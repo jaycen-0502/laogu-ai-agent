@@ -37,6 +37,15 @@ export type Page<T> = {
   total: number;
   pages: number;
 };
+export type WorkspaceDedupStats = {
+  active_confirmed_count: number;
+  active_claimed_count: number;
+  expired_count: number;
+  total_count: number;
+  retention_days: number;
+  claim_ttl_minutes: number;
+};
+
 export type Workspace = {
   workspace_id: string;
   id?: string;
@@ -49,6 +58,13 @@ export type Workspace = {
   profile_count?: number;
   account_count?: number;
   task_count?: number;
+  dedup_stats?: WorkspaceDedupStats;
+};
+
+export type AgentVersionStat = {
+  version: string;
+  total: number;
+  online: number;
 };
 export type AppReleaseItem = {
   id: string;
@@ -75,6 +91,7 @@ export type Agent = {
   status: string;
   last_heartbeat: string | null;
   profile_count: number;
+  synced_profile_count?: number;
   running_task_count: number;
   binding_status?: "BOUND" | "UNBOUND" | string;
   bound_ip?: string | null;
@@ -122,6 +139,7 @@ export type Profile = {
   agent_id: string;
   workspace_id: string;
   browser_status: string;
+  raw_browser_status?: string;
   x_username: string;
   x_account_id: string;
   login_status: string;
@@ -272,12 +290,20 @@ export type ControlProfile = Profile & {
 
 export type ControlAudit = Audit;
 
+export type ControlProxyCluster = {
+  endpoint: string;
+  count: number;
+  high_risk: boolean;
+  sample_profiles: string[];
+};
+
 export type ControlOverview = {
   generated_at: string;
   scope: "global" | "workspace";
   summary: ControlSummary;
   agents: ControlAgent[];
   profiles: ControlProfile[];
+  proxy_ip_clusters?: ControlProxyCluster[];
   recent_tasks: (Task & { script_name?: string; script_version?: number | null })[];
   recent_activities: Activity[];
   recent_audits: ControlAudit[];

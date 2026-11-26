@@ -56,6 +56,8 @@ class PersistentHistoryPool:
         self.retention_seconds = retention_seconds
         self._rw_lock = threading.Lock()
         self._lock_path = self.file_path.with_name(self.file_path.name + ".lock")
+        self._cache_mtime: float = -1.0
+        self._cache_data: Dict[str, Dict[str, float]] = {}
 
     @classmethod
     def get_instance(cls, storage_file: Path | str | None = None) -> "PersistentHistoryPool":
@@ -113,6 +115,8 @@ class PersistentHistoryPool:
 
     def _clean_and_load(self) -> Dict[str, Dict[str, float]]:
         if not self.file_path.exists():
+            self._cache_mtime = -1.0
+            self._cache_data = {}
             return {}
 
         raw_data = None
@@ -165,6 +169,12 @@ class PersistentHistoryPool:
 
         if has_expired:
             self._atomic_save(cleaned_data)
+        else:
+            try:
+                self._cache_mtime = os.path.getmtime(self.file_path)
+                self._cache_data = cleaned_data
+            except OSError:
+                self._cache_mtime = -1.0
 
         return cleaned_data
 
@@ -173,10 +183,10 @@ class PersistentHistoryPool:
         try:
             parent_dir = self.file_path.parent
             parent_dir.mkdir(parents=True, exist_ok=True)
-            # 使用临时文件做原子替换写入，防止断电或写入中途损坏 JSON
+            # 使用临时文件做原子替换写入，防止断电或写入中途损坏 JSON（紧凑格式降低读写耗时）
             with tempfile.NamedTemporaryFile("w", dir=parent_dir, delete=False, encoding="utf-8") as tmp:
                 temp_name = tmp.name
-                json.dump(data, tmp, ensure_ascii=False, indent=2)
+                json.dump(data, tmp, ensure_ascii=False, separators=(",", ":"))
 
             # 针对 Windows WinError 32 共享冲突进行指数退避重试
             replace_success = False
@@ -194,6 +204,11 @@ class PersistentHistoryPool:
             if not replace_success:
                 logger.error("原子保存去重池多次重试后仍然失败: %s", last_replace_err)
                 raise HistoryPoolError(f"Failed to replace history pool file: {last_replace_err}")
+            try:
+                self._cache_mtime = os.path.getmtime(self.file_path)
+                self._cache_data = data
+            except OSError:
+                self._cache_mtime = -1.0
         finally:
             # 无论发生任何序列化或重命名异常，孤立临时文件必须严格清理，杜绝磁盘泄漏
             if temp_name and os.path.exists(temp_name):
@@ -210,13 +225,23 @@ class PersistentHistoryPool:
             return set(account_data.keys())
 
     def is_visited(self, account_key: str, handle: str) -> bool:
-        """检查指定账号是否在近 30 天内已触达过该博主"""
+        """检查指定账号是否在近 30 天内已触达过该博主（带基于 mtime 的内存读缓存）"""
         if not account_key or not handle:
             return False
+        handle_lower = str(handle).lower()
+        acc_str = str(account_key)
+        with self._rw_lock:
+            try:
+                if self.file_path.exists():
+                    current_mtime = os.path.getmtime(self.file_path)
+                    if self._cache_mtime >= 0 and current_mtime == self._cache_mtime:
+                        return handle_lower in self._cache_data.get(acc_str, {})
+            except OSError:
+                pass
         with self._transaction():
             data = self._clean_and_load()
-            account_data = data.get(str(account_key), {})
-            return str(handle).lower() in account_data
+            account_data = data.get(acc_str, {})
+            return handle_lower in account_data
 
     def mark_visited(self, account_key: str, handle: str) -> None:
         """为指定账号记录一个触达博主，时间戳为当前时刻"""

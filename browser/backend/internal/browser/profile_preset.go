@@ -98,7 +98,7 @@ type IPInfo struct {
 	Lon         float64 `json:"lon"`
 }
 
-// FetchIPInfoViaProxy 通过指定代理访问 IP 接口获取地理与时区数据
+// FetchIPInfoViaProxy 通过指定代理访问 HTTPS IP 接口获取地理与时区数据（禁止明文 HTTP 泄露出口查询）
 func FetchIPInfoViaProxy(proxyURLStr string) (*IPInfo, error) {
 	client := &http.Client{Timeout: 10 * time.Second}
 
@@ -112,22 +112,58 @@ func FetchIPInfoViaProxy(proxyURLStr string) (*IPInfo, error) {
 		}
 	}
 
-	resp, err := client.Get("http://ip-api.com/json/?fields=status,countryCode,timezone,lat,lon")
-	if err != nil {
-		return nil, fmt.Errorf("通过代理拉取 IP 信息失败: %v", err)
+	resp, err := client.Get("https://ipwho.is/")
+	if err == nil {
+		defer resp.Body.Close()
+		var raw struct {
+			Success     bool    `json:"success"`
+			CountryCode string  `json:"country_code"`
+			Latitude    float64 `json:"latitude"`
+			Longitude   float64 `json:"longitude"`
+			Timezone    struct {
+				ID string `json:"id"`
+			} `json:"timezone"`
+		}
+		if decErr := json.NewDecoder(resp.Body).Decode(&raw); decErr == nil && raw.Success && raw.Timezone.ID != "" {
+			return &IPInfo{
+				Status:      "success",
+				CountryCode: raw.CountryCode,
+				Timezone:    raw.Timezone.ID,
+				Lat:         raw.Latitude,
+				Lon:         raw.Longitude,
+			}, nil
+		}
 	}
-	defer resp.Body.Close()
 
-	var info IPInfo
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+	resp2, err2 := client.Get("https://ipapi.co/json/")
+	if err2 != nil {
+		if err != nil {
+			return nil, fmt.Errorf("通过代理拉取 HTTPS IP 信息失败: %v", err)
+		}
+		return nil, fmt.Errorf("通过代理拉取 HTTPS IP 信息失败: %v", err2)
+	}
+	defer resp2.Body.Close()
+
+	var raw2 struct {
+		CountryCode string  `json:"country_code"`
+		Timezone    string  `json:"timezone"`
+		Latitude    float64 `json:"latitude"`
+		Longitude   float64 `json:"longitude"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&raw2); err != nil {
 		return nil, fmt.Errorf("解析 IP 元数据失败: %v", err)
 	}
-
-	if info.Status != "success" {
-		return nil, fmt.Errorf("IP 查询接口返回失败状态")
+	if strings.TrimSpace(raw2.Timezone) == "" {
+		return nil, fmt.Errorf("HTTPS IP 查询接口未返回有效时区")
 	}
 
-	return &info, nil
+	return &IPInfo{
+		Status:      "success",
+		CountryCode: raw2.CountryCode,
+		Timezone:    raw2.Timezone,
+		Lat:         raw2.Latitude,
+		Lon:         raw2.Longitude,
+	}, nil
 }
 
 // getAutoExtensionFlags 自动检测并返回挂载 ScriptCat 等扩展程序的 Flag
@@ -163,6 +199,23 @@ func getAutoExtensionFlags() []string {
 	return extFlags
 }
 
+func buildPresetCoreArgs(timezone, primaryLang, acceptLang, userAgent string, noiseSeed int64, cpuCores int) []string {
+	return []string{
+		fmt.Sprintf("--timezone=%s", timezone),
+		fmt.Sprintf("--lang=%s", primaryLang),
+		fmt.Sprintf("--accept-lang=%s", acceptLang),
+		fmt.Sprintf("--user-agent=%s", userAgent),
+		fmt.Sprintf("--fingerprint=%d", noiseSeed),
+		fmt.Sprintf("--fingerprint-hardware-concurrency=%d", cpuCores),
+		"--disable-blink-features=AutomationControlled",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--password-store=basic",
+		"--use-mock-keychain",
+		"--hide-crash-restore-bubble",
+	}
+}
+
 // GeneratePresetLaunchArgs 一键生成指定固定地区且带【随机参数扰动】的启动 Flag 列表
 func GeneratePresetLaunchArgs(region string) ([]string, error) {
 	preset, exists := regionPresets[region]
@@ -171,62 +224,24 @@ func GeneratePresetLaunchArgs(region string) ([]string, error) {
 	}
 
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-
-	// 1. 随机选取 User-Agent
 	selectedUA := preset.UserAgents[r.Intn(len(preset.UserAgents))]
-
-	// 2. 随机选取 CPU 核心数 (4, 8, 12, 16) 与内存 (8GB, 16GB, 32GB)
 	cpuCores := []int{4, 8, 12, 16}[r.Intn(4)]
-	memoryGB := []int{8, 16, 32}[r.Intn(3)]
-
-	// 3. 对经纬度施加微小随机偏移 (模拟同城不同街道)
-	latOffset := (r.Float64() - 0.5) * 0.1
-	lngOffset := (r.Float64() - 0.5) * 0.1
-	realLat := preset.Latitude + latOffset
-	realLng := preset.Longitude + lngOffset
-
-	// 4. 生成独特的确定性指纹 Seed (31位正整数)
 	randomNoiseSeed := r.Int63() & 0x7FFFFFFF
 	if randomNoiseSeed == 0 {
 		randomNoiseSeed = 1000000 + r.Int63n(9000000)
 	}
 
 	presetLang := strings.Split(preset.Languages[0], ",")[0]
-	args := []string{
-		fmt.Sprintf("--timezone=%s", preset.Timezone),
-		fmt.Sprintf("--lang=%s", presetLang),
-		fmt.Sprintf("--accept-lang=%s", preset.Languages[0]),
-
-		fmt.Sprintf("--user-agent=%s", selectedUA),
-		fmt.Sprintf("--js-flags=--max-old-space-size=%d", memoryGB*1024),
-
-		fmt.Sprintf("--fingerprint=%d", randomNoiseSeed),
-		fmt.Sprintf("--fingerprint-hardware-concurrency=%d", cpuCores),
-
-		fmt.Sprintf("--geolocation-latitude=%.6f", realLat),
-		fmt.Sprintf("--geolocation-longitude=%.6f", realLng),
-
-		// 【关键添加】抗自动化侦测与跨设备解密 Flag
-		"--excludeSwitches=enable-automation",
-		"--disable-infobars",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--password-store=basic",
-		"--use-mock-keychain",
-		"--hide-crash-restore-bubble",
-	}
-
-	// 5. 自动追加动态扩展挂载 Flag（解决跨电脑丢失插件问题）
+	args := buildPresetCoreArgs(preset.Timezone, presetLang, preset.Languages[0], selectedUA, randomNoiseSeed, cpuCores)
 	args = append(args, getAutoExtensionFlags()...)
 
 	return EnsureRuntimeFingerprintArgs(args), nil
 }
 
-// GenerateDynamicPresetArgs 根据输入的代理 IP 自动匹配时区/语言/坐标，硬件与指纹 Seed 保持全随机
+// GenerateDynamicPresetArgs 根据输入的代理 IP 自动匹配时区/语言，硬件与指纹 Seed 保持全随机
 func GenerateDynamicPresetArgs(proxyURL string) ([]string, int64, error) {
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 
-	// 1. 优先查代理 IP 的真正归属地
 	ipInfo, err := FetchIPInfoViaProxy(proxyURL)
 	if err != nil {
 		// 降级预案：若代理未能联网/不通，默认兜底使用美国纽约参数，保证服务不中断
@@ -238,22 +253,13 @@ func GenerateDynamicPresetArgs(proxyURL string) ([]string, int64, error) {
 		}
 	}
 
-	// 2. 硬件参数全随机 (CPU, 内存, UA, Canvas Seed)
 	selectedUA := defaultUserAgents[r.Intn(len(defaultUserAgents))]
 	cpuCores := []int{4, 8, 12, 16}[r.Intn(4)]
-	memoryGB := []int{8, 16, 32}[r.Intn(3)]
 	randomNoiseSeed := r.Int63() & 0x7FFFFFFF
 	if randomNoiseSeed == 0 {
 		randomNoiseSeed = 1000000 + r.Int63n(9000000)
 	}
 
-	// 3. 动态坐标抖动 Jitter
-	latOffset := (r.Float64() - 0.5) * 0.1
-	lngOffset := (r.Float64() - 0.5) * 0.1
-	realLat := ipInfo.Lat + latOffset
-	realLng := ipInfo.Lon + lngOffset
-
-	// 4. 获取代理对应国家的语言 Header 与规范主语言
 	langHeader, exists := countryLanguageMap[ipInfo.CountryCode]
 	if !exists {
 		langHeader = "en-US,en;q=0.9"
@@ -263,36 +269,7 @@ func GenerateDynamicPresetArgs(proxyURL string) ([]string, int64, error) {
 		primaryLang = "en-US"
 	}
 
-	// 5. 组合 Flags
-	args := []string{
-		fmt.Sprintf("--timezone=%s", ipInfo.Timezone),
-		fmt.Sprintf("--lang=%s", primaryLang),
-		fmt.Sprintf("--accept-lang=%s", langHeader),
-
-		fmt.Sprintf("--user-agent=%s", selectedUA),
-		fmt.Sprintf("--js-flags=--max-old-space-size=%d", memoryGB*1024),
-
-		fmt.Sprintf("--fingerprint=%d", randomNoiseSeed),
-		fmt.Sprintf("--fingerprint-hardware-concurrency=%d", cpuCores),
-
-		fmt.Sprintf("--geolocation-latitude=%.6f", realLat),
-		fmt.Sprintf("--geolocation-longitude=%.6f", realLng),
-
-		// 【关键添加】抗自动化侦测与跨设备解密 Flag
-		"--excludeSwitches=enable-automation",
-		"--disable-infobars",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--password-store=basic",
-		"--use-mock-keychain",
-		"--hide-crash-restore-bubble",
-	}
-
-	if proxyURL != "" {
-		args = append(args, fmt.Sprintf("--proxy-server=%s", proxyURL))
-	}
-
-	// 6. 自动追加动态扩展挂载 Flag（解决跨电脑丢失插件问题）
+	args := buildPresetCoreArgs(ipInfo.Timezone, primaryLang, langHeader, selectedUA, randomNoiseSeed, cpuCores)
 	args = append(args, getAutoExtensionFlags()...)
 
 	return EnsureRuntimeFingerprintArgs(args), randomNoiseSeed, nil

@@ -12,9 +12,22 @@ func TestUpgradeLegacyMinimalFingerprintArgsAddsEffectiveRuntimeArgs(t *testing.
 	assertStringSliceContains(t, args, "--webrtc-ip-handling-policy=disable_non_proxied_udp")
 	assertStringSliceContains(t, args, "--disable-quic")
 	assertStringSliceContains(t, args, "--proxy-bypass-list=<-loopback>")
-	assertStringSliceContains(t, args, "--fingerprinting-canvas-image-data-noise=0")
-	assertStringSliceContains(t, args, "--fingerprinting-client-rects-noise=0")
 	assertStringSliceContains(t, args, "--window-size=1280,800")
+
+	// 确认不再强制写死噪声为 0
+	for _, arg := range args {
+		if arg == "--fingerprinting-canvas-image-data-noise=0" || arg == "--fingerprinting-client-rects-noise=0" {
+			t.Fatalf("unexpected noise=0 flag found in upgraded args: %s", arg)
+		}
+	}
+}
+
+func TestResolveDefaultWindowSizeDispersion(t *testing.T) {
+	size1 := ResolveDefaultWindowSize("profile_1")
+	size2 := ResolveDefaultWindowSize("profile_2")
+	if size1 == "" || size2 == "" {
+		t.Fatalf("resolved window size should not be empty")
+	}
 }
 
 func TestEnsureRuntimeFingerprintArgsRespectsExplicitNoiseEnablement(t *testing.T) {

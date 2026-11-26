@@ -309,6 +309,7 @@ function WorkspacesPage({ user }: { user: User }) {
   const [name, setName] = useState("");
   const [message, setMessage] = useState("");
   const [selected, setSelected] = useState<Workspace | null>(null);
+  const [dedupBusy, setDedupBusy] = useState(false);
   const result = usePage<Workspace>(
     `/workspaces?paged=true&page=${page}&page_size=20&q=${encodeURIComponent(q)}`,
     [page, q],
@@ -336,6 +337,41 @@ function WorkspacesPage({ user }: { user: User }) {
       }),
     );
     result.reload();
+  };
+  const copyStudioToken = async () => {
+    if (!selected?.studio_token) return;
+    await navigator.clipboard.writeText(selected.studio_token);
+    setMessage("已复制 Studio Token");
+  };
+  const rotateStudioToken = async () => {
+    if (!selected) return;
+    if (!window.confirm("轮换 Studio Token 后，正在使用旧协同码的运行端需要同步更新。确定继续吗？")) return;
+    setDedupBusy(true);
+    try {
+      const updated = await apiClient<Workspace>(`/workspaces/${selected.workspace_id}/studio-token/rotate`, { method: "POST" });
+      setSelected((prev) => prev ? { ...prev, studio_token: updated.studio_token } : prev);
+      setMessage("Studio Token 已轮换生效");
+    } catch (exc) {
+      setMessage(errorText(exc));
+    } finally {
+      setDedupBusy(false);
+    }
+  };
+  const pruneDedup = async () => {
+    if (!selected) return;
+    setDedupBusy(true);
+    try {
+      const res = await apiClient<{ deleted: number; stats: Workspace["dedup_stats"] }>(
+        `/workspaces/${selected.workspace_id}/dedup-prune`,
+        { method: "POST" }
+      );
+      setSelected((prev) => prev ? { ...prev, dedup_stats: res.stats } : prev);
+      setMessage(`已清理 ${res.deleted} 条过期去重记录`);
+    } catch (exc) {
+      setMessage(errorText(exc));
+    } finally {
+      setDedupBusy(false);
+    }
   };
   return (
     <>
@@ -403,8 +439,25 @@ function WorkspacesPage({ user }: { user: User }) {
             <code style={{ fontSize: "1rem", fontWeight: "bold", background: "#eef2f7", padding: "0.2rem 0.6rem", borderRadius: "4px", userSelect: "all" }}>
               {selected.studio_token || "未分配"}
             </code>
+            {selected.studio_token && <button type="button" onClick={() => void copyStudioToken()}>复制</button>}
+            {(user.role === "ADMIN" || user.role === "OWNER") && (
+              <button type="button" disabled={dedupBusy} onClick={() => void rotateStudioToken()}>轮换协同码</button>
+            )}
             <small style={{ color: "#666" }}>（各电脑客户端填入此协同码即可实现跨设备防重复去重）</small>
           </div>
+          {selected.dedup_stats && (
+            <div className="control-stat-strip" style={{ marginBottom: "1rem" }}>
+              <span>跨设备去重池（{selected.dedup_stats.retention_days} 天窗口）：</span>
+              <span>已确认防重 <strong>{selected.dedup_stats.active_confirmed_count}</strong></span>
+              <span>租约锁定中 <strong>{selected.dedup_stats.active_claimed_count}</strong></span>
+              <span>已过期待回收 <strong>{selected.dedup_stats.expired_count}</strong></span>
+              {(user.role === "ADMIN" || user.role === "OWNER") && (
+                <button type="button" disabled={dedupBusy || selected.dedup_stats.expired_count === 0} onClick={() => void pruneDedup()}>
+                  {dedupBusy ? "清理中…" : "立即清理过期记录"}
+                </button>
+              )}
+            </div>
+          )}
           {user.role === "ADMIN" && (
             <button onClick={toggle}>
               {selected.status === "ACTIVE" ? "禁用工作区" : "启用工作区"}
@@ -627,7 +680,11 @@ if ($setupSucceeded) {
                 <State value={item.status} />
               </td>
               <td>{fmt(item.last_heartbeat)}</td>
-              <td>{item.profile_count}</td>
+              <td>
+                {item.synced_profile_count != null && item.synced_profile_count !== item.profile_count
+                  ? `${item.synced_profile_count} (心跳 ${item.profile_count})`
+                  : item.profile_count}
+              </td>
               <td>{item.running_task_count}</td>
               <td>{item.client_version}</td>
               <td><State value={item.binding_status === "BOUND" ? "已绑定" : "未绑定"} /><small className="mono agent-ip-info">{item.ip_country || "未知"}{item.last_ip ? ` · ${item.last_ip}` : ""}</small></td>
@@ -657,7 +714,7 @@ if ($setupSucceeded) {
             　最近心跳：{fmt(selected.last_heartbeat)}
           </p>
           <p>
-            浏览器环境：{selected.profiles?.length || 0}　账号：
+            浏览器环境：{selected.profiles?.length || 0}（心跳 {selected.profile_count}）　账号：
             {selected.accounts?.length || 0}　最近任务：
             {selected.recent_tasks?.length || 0}
           </p>

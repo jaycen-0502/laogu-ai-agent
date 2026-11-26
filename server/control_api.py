@@ -135,26 +135,46 @@ def register_control_routes(
                 aggregate[field] += int(getattr(item, field) or 0)
 
         agent_payloads = []
+        agent_status_by_id: dict[str, dict] = {}
+        agent_has_hb: dict[str, bool] = {}
         for agent in sorted(agents, key=lambda item: item.created_at or datetime.min, reverse=True):
             payload = agent_serializer(agent, settings)
             agent_tasks = [task for task in tasks if task.agent_id == agent.id]
-            payload["profile_total"] = sum(1 for profile in profiles if profile.agent_id == agent.id)
+            synced_count = sum(1 for profile in profiles if profile.agent_id == agent.id)
+            payload["synced_profile_count"] = synced_count
+            payload["profile_total"] = synced_count
             payload["pending_tasks"] = sum(1 for task in agent_tasks if task.status in {"PENDING", "DISPATCHED"})
             payload["running_tasks"] = sum(1 for task in agent_tasks if task.status == "RUNNING")
+            agent_status_by_id[agent.id] = payload
+            agent_has_hb[agent.id] = bool(agent.last_heartbeat)
             agent_payloads.append(payload)
 
         accounts_by_key = {(account.agent_id, account.profile_id): account for account in accounts}
+        agents_by_id = {agent.id: agent for agent in agents}
+        proxy_cluster_profiles: dict[str, list[str]] = {}
         profile_payloads = []
         for profile in sorted(profiles, key=lambda item: item.profile_id):
             account = accounts_by_key.get((profile.agent_id, profile.profile_id))
             payload = profile_serializer(profile, account)
+            agent = agents_by_id.get(profile.agent_id)
+            agent_meta = agent_status_by_id.get(profile.agent_id)
+            if agent and agent_has_hb.get(profile.agent_id) and agent_meta and agent_meta["status"] != "ONLINE" and payload.get("browser_status") == "RUNNING":
+                payload = {
+                    **payload,
+                    "raw_browser_status": payload["browser_status"],
+                    "browser_status": "OFFLINE",
+                }
+            cluster_key = (profile.exit_ip or "").strip() or (
+                f"{profile.proxy_host.strip()}:{profile.proxy_port}" if (profile.proxy_host or "").strip() else ""
+            )
+            if cluster_key:
+                proxy_cluster_profiles.setdefault(cluster_key, []).append(profile.x_username or profile.profile_id)
             profile_tasks = sorted(
                 (task for task in tasks if task.profile_id == profile.profile_id and task.agent_id == profile.agent_id),
                 key=lambda item: item.created_at or datetime.min,
                 reverse=True,
             )
             current = next((task for task in profile_tasks if task.status in {"PENDING", "DISPATCHED", "RUNNING"}), None)
-            agent = db.get(Agent, profile.agent_id)
             payload |= {
                 "agent_name": agent.agent_name if agent else "",
                 "profile_record_id": profile.id,
@@ -165,6 +185,17 @@ def register_control_routes(
                 ),
             }
             profile_payloads.append(payload)
+
+        proxy_ip_clusters = [
+            {
+                "endpoint": key,
+                "count": len(handles),
+                "high_risk": len(handles) >= 5,
+                "sample_profiles": handles[:6],
+            }
+            for key, handles in sorted(proxy_cluster_profiles.items(), key=lambda kv: len(kv[1]), reverse=True)
+            if len(handles) >= 2
+        ]
 
         status_counts = Counter(task.status for task in tasks)
         agent_status_counts = Counter(agent_serializer(agent, settings)["status"] for agent in agents)
@@ -215,6 +246,7 @@ def register_control_routes(
             },
             "agents": agent_payloads,
             "profiles": profile_payloads,
+            "proxy_ip_clusters": proxy_ip_clusters,
             "recent_tasks": task_details(db, recent_tasks),
             "recent_activities": [activity_serializer(item) for item in recent_activities],
             "recent_audits": [audit_dict(item) for item in recent_audits],
@@ -258,12 +290,20 @@ def register_control_routes(
             profile_today["automation_runs"] += 1
             for field in metric_fields:
                 profile_today[field] += int(getattr(item, field) or 0)
+        agent_payload = agent_serializer(agent, settings) if agent else None
+        profile_payload = profile_serializer(profile, account)
+        if agent and agent.last_heartbeat and agent_payload and agent_payload["status"] != "ONLINE" and profile_payload.get("browser_status") == "RUNNING":
+            profile_payload = {
+                **profile_payload,
+                "raw_browser_status": profile_payload["browser_status"],
+                "browser_status": "OFFLINE",
+            }
         return {
-            "profile": profile_serializer(profile, account) | {
+            "profile": profile_payload | {
                 "profile_record_id": profile.id,
                 "today_metrics": profile_today,
             },
-            "agent": agent_serializer(agent, settings) if agent else None,
+            "agent": agent_payload,
             "account": account_serializer(account) if account else None,
             "tasks": task_details(db, tasks),
             "activities": [activity_serializer(item) for item in activities],

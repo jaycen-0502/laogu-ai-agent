@@ -316,15 +316,15 @@ func (a *App) prepareBrowserLaunchContext(input browserStartInput, profile *Brow
 }
 
 func buildBrowserLaunchArgs(userDataDir string, debugPort int, effectiveProxy string, extensionDirs []string, fingerprintLaunchArgs []string, sanitizedProfileLaunchArgs []string, sanitizedExtraLaunchArgs []string, launchTargets []string) []string {
-	fingerprintLaunchArgs = browser.EnsureRuntimeFingerprintArgs(fingerprintLaunchArgs)
+	profileID := filepath.Base(userDataDir)
+	fingerprintLaunchArgs = browser.EnsureRuntimeFingerprintArgs(fingerprintLaunchArgs, profileID)
 	args := []string{
 		fmt.Sprintf("--user-data-dir=%s", userDataDir),
 		fmt.Sprintf("--remote-debugging-port=%d", debugPort),
 		"--disable-session-crashed-bubble",
 
 		// === 核心抗自动化侦测与指纹伪装 ===
-		"--excludeSwitches=enable-automation",           // 隐藏“受自动测试软件控制”警告条
-		"--disable-infobars",                           // 禁用通知信息栏
+		"--disable-blink-features=AutomationControlled", // 抹除 Blink 内核级自动化控制标志位与 navigator.webdriver 特征
 		"--no-first-run",                               // 跳过首次启动引导页
 		"--no-default-browser-check",                   // 跳过默认浏览器提示
 		"--password-store=basic",                       // 跨系统独立凭据存储
@@ -367,7 +367,11 @@ func appendEffectiveProxyLaunchArg(args []string, effectiveProxy string) []strin
 		return append(args, "--no-proxy-server")
 	}
 	if effectiveProxy != "" {
-		return append(args, fmt.Sprintf("--proxy-server=%s", effectiveProxy))
+		return append(
+			args,
+			fmt.Sprintf("--proxy-server=%s", effectiveProxy),
+			"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+		)
 	}
 	return args
 }

@@ -69,12 +69,18 @@ _REDLINE_REGEX = re.compile(
 
 # 真实日本成年生活锚点词 (不可伪造的日常生活琐事与真实爱好)
 ADULT_LIFE_ANCHORS = [
-    # 餐饮生活
+    # 餐饮生活 (JP / EN / ZH)
     "ラーメン", "カフェ", "ランチ", "晩酌", "自炊", "ビール", "定食", "美味しかった", "ごちそうさまでした", "お弁当",
-    # 通勤与职场吐槽
+    "coffee", "lunch", "dinner", "breakfast", "cooking", "bakery", "matcha",
+    "咖啡", "美食", "探店", "下厨", "早餐", "晚餐",
+    # 通勤与职场日常
     "出勤", "退勤", "残業", "お疲れ様", "雨", "晴れ", "暑い", "寒い", "電車遅延", "眠い", "帰宅", "有休",
+    "morning", "commute", "weekend", "workday", "coding", "remote", "deadline",
+    "通勤", "加班", "周末", "下班", "早安", "晚安", "日常",
     # 健康与休闲爱好
-    "キャンプ", "バイク", "ツーリング", "散歩", "ドライブ", "筋トレ", "サウナ", "温泉", "読書", "釣り", "DIY"
+    "キャンプ", "バイク", "ツーリング", "散歩", "ドライブ", "筋トレ", "サウナ", "温泉", "読書", "釣り", "DIY",
+    "workout", "fitness", "running", "cycling", "hiking", "travel", "reading", "photography", "gaming", "music",
+    "健身", "跑步", "徒步", "旅行", "摄影", "读书", "露营"
 ]
 
 class AuthenticityLearner:
@@ -136,13 +142,17 @@ class AuthenticityLearner:
 
     @classmethod
     def extract_life_features(cls, text: str) -> List[str]:
-        """从推文或 Bio 中提取成年生活特征"""
+        """从推文或 Bio 中提取多语种成年生活特征"""
         if not text:
             return []
         norm = unicodedata.normalize('NFKC', text)
+        norm_lower = norm.lower()
         found = []
         for anchor in ADULT_LIFE_ANCHORS:
-            if anchor in norm:
+            if anchor.isascii():
+                if re.search(rf'\b{re.escape(anchor.lower())}\b', norm_lower):
+                    found.append(anchor)
+            elif anchor in norm:
                 found.append(anchor)
         return found
 
@@ -156,7 +166,7 @@ class AuthenticityLearner:
         following_count: int
     ) -> Tuple[bool, int, str, List[str]]:
         """
-        综合研判博主真人度
+        综合研判博主真人度与互关倾向
         返回: (是否通过, 综合评分 0-100, 原因, 提取到的生活特征列表)
         """
         cls.init_db()
@@ -166,11 +176,14 @@ class AuthenticityLearner:
         if hit:
             return False, 10, reason, []
 
-        # 2. 互关比例核查 (散户通常互关比在 0.60 ~ 1.60)
+        # 2. 互关倾向与健康比例核查：
+        # 散户通常关注数 >= 粉丝数 (following/follower >= 0.8)，单向大V (follower/following > 4.0) 极少回关
         f_in = max(1, following_count)
         ratio = follower_count / f_in
-        if follower_count > 40 and not (0.60 <= ratio <= 1.60):
-            return False, 30, f"互关比异常 ({ratio:.2f})，不符合散户生活号特征", []
+        if follower_count > 100 and following_count > 0 and ratio > 4.0:
+            return False, 30, f"单向大V关注比过高 ({ratio:.2f})，回关意愿偏低", []
+        if following_count > 2500 and follower_count < 30:
+            return False, 25, f"极端关注泛滥疑似机器号 (关注 {following_count} / 粉丝 {follower_count})", []
 
         # 3. 推文原创度核查
         total_tweets = len(tweets)
@@ -197,7 +210,8 @@ class AuthenticityLearner:
             except Exception:
                 pass
 
-        base_score = 50 + int(originality * 20) + min(20, len(extracted) * 10) + db_bonus
+        mutual_intent_bonus = 10 if (following_count >= 10 and 0.8 <= (following_count / max(1, follower_count)) <= 5.0) else 0
+        base_score = 50 + mutual_intent_bonus + int(originality * 20) + min(20, len(extracted) * 10) + db_bonus
         final_score = max(0, min(100, base_score))
 
         if final_score < 60:
@@ -263,6 +277,8 @@ class AuthenticityLearner:
                 features = json.loads(row['extracted_features'] or '[]')
 
                 did_follow_back = check_followback_callback(handle)
+                if did_follow_back is None:
+                    continue
                 new_status = 'followed_back' if did_follow_back else 'ignored'
 
                 conn.execute("""

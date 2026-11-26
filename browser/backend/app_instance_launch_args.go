@@ -232,8 +232,7 @@ func (a *App) openBrowserWindowForRunningProfile(profile *BrowserProfile, extraL
 	args := []string{
 		fmt.Sprintf("--user-data-dir=%s", userDataDir),
 		// === 关键抗封锁 Flag 汇总 ===
-		"--excludeSwitches=enable-automation",           // 隐藏顶部的“正受自动测试软件控制”警告条
-		"--disable-infobars",                            // 禁用信息栏通知
+		"--disable-blink-features=AutomationControlled", // 抹除 Blink 内核级自动化控制标志位与 navigator.webdriver 特征
 		"--no-first-run",                                // 跳过 Chrome 首次运行引导页
 		"--no-default-browser-check",                    // 跳过默认浏览器提示
 		"--password-store=basic",                        // 避免不同环境凭据冲突
@@ -264,7 +263,8 @@ func (a *App) openBrowserWindowForRunningProfile(profile *BrowserProfile, extraL
 	args = append(args, sanitizedExtraLaunchArgs...)
 
 	// === 保底机制：确保 Canvas / ClientRects / WebRTC 防泄露参数 100% 被注入 ===
-	args = browser.EnsureRuntimeFingerprintArgs(args)
+	profileID := filepath.Base(userDataDir)
+	args = browser.EnsureRuntimeFingerprintArgs(args, profileID)
 
 	if len(startURLs) > 0 {
 		args = append(args, startURLs...)

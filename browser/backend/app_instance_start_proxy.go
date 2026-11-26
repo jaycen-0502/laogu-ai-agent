@@ -41,12 +41,24 @@ func (a *App) resolveBrowserStartProxy(input browserStartInput, profile *Browser
 			return "", profileProxyBridgeRef{}, false, startErr
 		}
 	} else if resolvedProxyID != "" {
+		foundInPool := false
 		for _, item := range proxies {
 			if strings.EqualFold(item.ProxyId, resolvedProxyID) {
 				resolvedProxyID = strings.TrimSpace(item.ProxyId)
 				resolvedProxyConfig = strings.TrimSpace(item.ProxyConfig)
+				foundInPool = true
 				break
 			}
+		}
+		if !foundInPool && !strings.EqualFold(resolvedProxyID, temporaryDirectProxyID) && !strings.EqualFold(resolvedProxyID, "__direct__") && !strings.EqualFold(resolvedProxyID, "direct") && resolvedProxyConfig == "" {
+			startErr := fmt.Errorf("实例启动失败：绑定的代理节点 (%s) 已失效或不存在，已阻止直连降级以保护真实 IP", resolvedProxyID)
+			profile.LastError = startErr.Error()
+			log.Error("实例绑定代理失效，拒绝直连降级",
+				logger.F("profile_id", profileID),
+				logger.F("proxy_id", resolvedProxyID),
+				logger.F("reason", startErr.Error()),
+			)
+			return "", profileProxyBridgeRef{}, false, startErr
 		}
 	}
 

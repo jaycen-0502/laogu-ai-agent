@@ -80,9 +80,8 @@ func (m *Manager) ApplyDefaults(profile *Profile) bool {
 				logger.F("profile_id", profile.ProfileId),
 				logger.F("missing_proxy_id", missingProxyID),
 			)
-		} else if m.bindProfileToDirectProxy(profile) {
-			proxyChanged = true
-			log.Warn("实例代理未找到，已回退到直连",
+		} else {
+			log.Warn("实例绑定的代理ID不存在且未提供独立代理配置，保留原 ProxyId 以便启动阶段阻断直连泄漏",
 				logger.F("profile_id", profile.ProfileId),
 				logger.F("missing_proxy_id", missingProxyID),
 			)

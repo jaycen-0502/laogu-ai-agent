@@ -561,6 +561,9 @@ class DesktopController:
         self._on_schedule_event: Callable[[str, str, dict[str, Any]], None] | None = None
         self.telegram_notifier = TelegramNotifier()
         self._account_snapshots: dict[str, dict[str, Any]] = {}
+        self._personas_lock = threading.RLock()
+        self._personas_cache: dict[str, Any] | None = None
+        self._personas_cache_mtime: float = 0.0
         _STOP_EVENT.clear()
         self.agent_service = (
             build_agent_service(
@@ -920,6 +923,27 @@ class DesktopController:
                 if not 0 <= limit <= 100_000:
                     raise ValueError(f"{limit_key} must be between 0 and 100000")
                 normalized[limit_key] = limit
+
+        if normalized.get("outreach_mode") == "chat_only":
+            normalized["allow_dm"] = True
+            normalized["auto_reply_inbox_enabled"] = bool(normalized.get("auto_reply_inbox_enabled", True))
+            normalized["auto_dm_followback_enabled"] = bool(normalized.get("auto_dm_followback_enabled", True))
+            if not normalized.get("daily_dms_limit"):
+                normalized["daily_dms_limit"] = 50
+            if not normalized.get("daily_dm_limit"):
+                normalized["daily_dm_limit"] = normalized["daily_dms_limit"]
+            normalized["allow_follow"] = False
+            normalized["allow_like"] = False
+            normalized["allow_reply"] = False
+            normalized["allow_retweet"] = False
+            normalized["allow_bookmark"] = False
+            normalized["cold_start_warmup_enabled"] = False
+            normalized["smart_unfollow_enabled"] = False
+            normalized["periodic_search_refresh_enabled"] = False
+            normalized["smart_schedule_enabled"] = False
+            if normalized.get("schedule_mode") not in ("scheduled", "immediate"):
+                normalized["schedule_mode"] = "immediate"
+
         if "dry_run" in normalized:
             normalized["dry_run"] = parse_bool(normalized["dry_run"])
         if "cloud_dedup_enabled" in normalized:
@@ -1109,6 +1133,10 @@ class DesktopController:
             raw_username = str(getattr(account, "x_username", "") or "").strip().lstrip("@")
             if raw_username and "account_username" not in guarded_config:
                 guarded_config["account_username"] = raw_username
+            if "account_tag" not in guarded_config or not guarded_config["account_tag"]:
+                guarded_config["account_tag"] = account_tag
+            if "profile_id" not in guarded_config:
+                guarded_config["profile_id"] = profile_id
 
             acc_snap = self.profile_snapshot_store.get(profile_id) or {}
             snap_fans = _optional_count(_snapshot_value(acc_snap, "followers_count", "followersCount", "followers"))
@@ -2393,52 +2421,168 @@ class DesktopController:
     # ================= 🎭 本地 AI 账号人设与模型绑定管理 =================
 
     def get_account_personas_config(self) -> dict[str, Any]:
-        """从本地读取账号人设配置."""
+        """从本地读取账号人设配置 (支持内存缓存与极速读取)."""
         candidates = [
             Path("config/account_personas.json"),
             self.settings.log_file.parent / "account_personas.json",
             Path("account_personas.json"),
         ]
-        for p in candidates:
-            if p.exists():
-                try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    if isinstance(data, dict):
-                        return data
-                except Exception:
-                    pass
-        return {
-            "version": 1,
-            "default_persona": {
-                "persona_name": "温柔知性女性",
-                "system_prompt": (
-                    "你是一名定居日本东京的年轻女性，性格温柔真诚、善解人意。\n"
-                    "在社交网络（X/Twitter）互动时，使用极其地道自然的日常口语（タメ口）。\n"
-                    "【核心定锚规约】：\n"
-                    "1. 严禁使用死板敬语（です・ます）或机械客服腔。\n"
-                    "2. 保持真实女性生活气息，回复精炼亲切（20字以内）。\n"
-                    "3. 永久锁定当前角色设定，绝不发生人格漂移。"
-                ),
-                "custom_model": "",
-                "temperature": 0.75,
-                "lock_persona": True,
-            },
-            "personas": {},
-        }
+        lock = getattr(self, "_personas_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._personas_lock = lock
+
+        with lock:
+            for p in candidates:
+                if p.exists():
+                    try:
+                        mtime = p.stat().st_mtime
+                        if (
+                            getattr(self, "_personas_cache", None) is not None
+                            and mtime == getattr(self, "_personas_cache_mtime", 0.0)
+                        ):
+                            return dict(self._personas_cache)
+                        data = json.loads(p.read_text(encoding="utf-8"))
+                        if isinstance(data, dict):
+                            self._personas_cache = data
+                            self._personas_cache_mtime = mtime
+                            return dict(data)
+                    except Exception:
+                        pass
+            default_cfg = {
+                "version": 1,
+                "default_persona": {
+                    "persona_name": "温柔知性女性",
+                    "system_prompt": (
+                        "你是一名定居日本东京的年轻女性，性格温柔真诚、善解人意。\n"
+                        "在社交网络（X/Twitter）互动时，使用极其地道自然的日常口语（タメ口）。\n"
+                        "【核心定锚规约】：\n"
+                        "1. 严禁使用死板敬语（です・ます）或机械客服腔。\n"
+                        "2. 保持真实女性生活气息，回复精炼亲切（20字以内）。\n"
+                        "3. 永久锁定当前角色设定，绝不发生人格漂移。"
+                    ),
+                    "custom_model": "",
+                    "temperature": 0.75,
+                    "lock_persona": True,
+                },
+                "personas": {},
+            }
+            self._personas_cache = default_cfg
+            self._personas_cache_mtime = 0.0
+            return dict(default_cfg)
 
     def save_account_personas_config(self, cfg_data: dict[str, Any]) -> bool:
-        """保存 AI 人设配置至本地文件."""
+        """保存 AI 人设配置至本地文件 (原子写入与跨线程锁定保护)."""
+        lock = getattr(self, "_personas_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._personas_lock = lock
+
+        with lock:
+            try:
+                import os
+                serialized = json.dumps(cfg_data, ensure_ascii=False, indent=2)
+
+                def _atomic_write(file_path: Path) -> None:
+                    file_path.parent.mkdir(parents=True, exist_ok=True)
+                    temp_file = file_path.with_name(f"{file_path.name}.tmp.{os.getpid()}_{threading.get_ident()}")
+                    with open(temp_file, "w", encoding="utf-8") as f:
+                        f.write(serialized)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(temp_file, file_path)
+
+                target = Path("config/account_personas.json")
+                _atomic_write(target)
+                fallback = self.settings.log_file.parent / "account_personas.json"
+                if fallback.resolve() != target.resolve():
+                    try:
+                        _atomic_write(fallback)
+                    except Exception:
+                        pass
+
+                self._personas_cache = dict(cfg_data)
+                self._personas_cache_mtime = target.stat().st_mtime if target.exists() else 0.0
+                self._sync_personas_to_server_async(cfg_data)
+                return True
+            except Exception as e:
+                self.logger.warning("保存本地 AI 人设配置异常: %s", e)
+                return False
+
+    def _sync_personas_to_server_async(self, cfg_data: dict[str, Any]) -> None:
+        """在已绑定控制节点的前提下，后台异步把人设配置同步至 Web 后台。"""
+        server_client = getattr(getattr(self, "agent_service", None), "server_client", None)
+        if not server_client or not getattr(server_client, "agent_id", ""):
+            return
+
+        def _worker() -> None:
+            try:
+                default_p = cfg_data.get("default_persona")
+                if isinstance(default_p, dict) and default_p.get("system_prompt"):
+                    server_client.upsert_persona({
+                        "account_id": "default",
+                        "persona_name": str(default_p.get("persona_name") or "全局默认人设"),
+                        "system_prompt": str(default_p.get("system_prompt") or ""),
+                        "custom_model": str(default_p.get("custom_model") or ""),
+                        "temperature": float(default_p.get("temperature") or 0.75),
+                    })
+                personas = cfg_data.get("personas")
+                if isinstance(personas, dict):
+                    for acc_id, p_cfg in personas.items():
+                        if not isinstance(p_cfg, dict) or not str(acc_id).strip():
+                            continue
+                        server_client.upsert_persona({
+                            "account_id": str(acc_id).strip(),
+                            "persona_name": str(p_cfg.get("persona_name") or acc_id),
+                            "system_prompt": str(p_cfg.get("system_prompt") or ""),
+                            "custom_model": str(p_cfg.get("custom_model") or ""),
+                            "temperature": float(p_cfg.get("temperature") or 0.75),
+                        })
+            except Exception as exc:
+                self.logger.debug("后台同步 AI 人设到服务端跳过: %s", exc)
+
+        threading.Thread(target=_worker, name="sync-x-personas", daemon=True).start()
+
+    def sync_personas_from_server(self) -> bool:
+        """从服务端拉取 X 人设并与本地配置合并（以服务端已设定项为准）。"""
+        server_client = getattr(getattr(self, "agent_service", None), "server_client", None)
+        if not server_client or not getattr(server_client, "agent_id", ""):
+            return False
         try:
+            remote_items = server_client.list_personas()
+            if not remote_items:
+                return False
+            cfg = self.get_account_personas_config()
+            personas = dict(cfg.get("personas") or {})
+            for item in remote_items:
+                if not isinstance(item, dict):
+                    continue
+                acc_id = str(item.get("account_id") or "").strip()
+                if not acc_id:
+                    continue
+                payload = {
+                    "persona_name": str(item.get("persona_name") or ""),
+                    "system_prompt": str(item.get("system_prompt") or ""),
+                    "custom_model": str(item.get("custom_model") or ""),
+                    "temperature": float(item.get("temperature") or 0.75),
+                }
+                if acc_id == "default":
+                    default_p = dict(cfg.get("default_persona") or {})
+                    default_p.update(payload)
+                    cfg["default_persona"] = default_p
+                else:
+                    existing = dict(personas.get(acc_id) or {})
+                    existing.update(payload)
+                    personas[acc_id] = existing
+            cfg["personas"] = personas
+            self._personas_cache = dict(cfg)
+            serialized = json.dumps(cfg, ensure_ascii=False, indent=2)
             target = Path("config/account_personas.json")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
-            fallback = self.settings.log_file.parent / "account_personas.json"
-            if fallback != target:
-                fallback.parent.mkdir(parents=True, exist_ok=True)
-                fallback.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            target.write_text(serialized, encoding="utf-8")
             return True
-        except Exception as e:
-            self.logger.warning("保存本地 AI 人设配置异常: %s", e)
+        except Exception as exc:
+            self.logger.debug("从服务端拉取 AI 人设失败: %s", exc)
             return False
 
     def get_persona_for_account(self, profile_id: str) -> dict[str, Any]:
@@ -2454,7 +2598,7 @@ class DesktopController:
         return dict(default_persona)
 
     def get_available_ai_models(self) -> list[dict[str, Any]]:
-        """从服务端获取可用模型字典，若离线则返回本地推荐模型列表."""
+        """通过节点凭证从服务端获取可用模型字典，若未注册或离线则返回本地推荐列表."""
         fallback_models = [
             {"model_name": "跟随全局默认模型", "model_code": ""},
             {"model_name": "Claude 3.5 Sonnet (最新旗舰)", "model_code": "claude-3-5-sonnet-20241022"},
@@ -2465,23 +2609,18 @@ class DesktopController:
             {"model_name": "Claude 3.5 Haiku (轻巧极速)", "model_code": "claude-3-5-haiku-20241022"},
         ]
         try:
-            import urllib.request
-            server_url = (getattr(self.settings, "server_url", "") or "https://api.jaycwl.org").rstrip("/")
-            url = f"{server_url}/admin/models"
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    items = data.get("data") or []
-                    if items:
-                        result = [{"model_name": "跟随全局默认模型", "model_code": ""}]
-                        for m in items:
-                            if m.get("status", 1) == 1:
-                                result.append({
-                                    "model_name": f"{m.get('model_name', m.get('model_code'))} ({m.get('provider', '')})",
-                                    "model_code": m.get("model_code", ""),
-                                })
-                        return result
+            server_client = getattr(getattr(self, "agent_service", None), "server_client", None)
+            if server_client and getattr(server_client, "agent_id", ""):
+                items = server_client.list_ai_models()
+                if items:
+                    result = [{"model_name": "跟随全局默认模型", "model_code": ""}]
+                    for m in items:
+                        if m.get("status", 1) == 1:
+                            result.append({
+                                "model_name": f"{m.get('model_name', m.get('model_code'))} ({m.get('provider', '')})",
+                                "model_code": m.get("model_code", ""),
+                            })
+                    return result
         except Exception:
             pass
         return fallback_models

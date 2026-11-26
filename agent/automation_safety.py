@@ -106,7 +106,9 @@ class AutomationRunGuard:
         with self._lock:
             active_cfg = dict(self.config)
         default_allowed = action not in ("reply", "bookmark", "retweet")
-        if not _enabled(active_cfg.get(f"allow_{action}"), default_allowed):
+        if active_cfg.get("outreach_mode") == "chat_only" and action == "dm":
+            pass
+        elif not _enabled(active_cfg.get(f"allow_{action}"), default_allowed):
             return ActionDecision(False, f"控制中心已禁止{_action_label(action)}")
         if _enabled(active_cfg.get("dry_run"), False):
             return ActionDecision(False, "预演模式不会执行互动动作")
@@ -176,10 +178,14 @@ class AutomationSafetyStore:
                     status TEXT NOT NULL,
                     reason TEXT NOT NULL DEFAULT '',
                     run_id TEXT NOT NULL DEFAULT '',
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    cooldown_until TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            risk_cols = {row[1] for row in db.execute("PRAGMA table_info(automation_safety_risks)")}
+            if "cooldown_until" not in risk_cols:
+                db.execute("ALTER TABLE automation_safety_risks ADD COLUMN cooldown_until TEXT NOT NULL DEFAULT ''")
         try:
             self.cleanup_old_actions(30)
         except Exception:
@@ -233,12 +239,18 @@ class AutomationSafetyStore:
     def risk_status(self, profile_id: str) -> dict[str, str]:
         with self._lock, self._connect() as db:
             row = db.execute(
-                "SELECT status,reason,run_id,updated_at FROM automation_safety_risks WHERE profile_id=?",
+                "SELECT status,reason,run_id,updated_at,cooldown_until FROM automation_safety_risks WHERE profile_id=?",
                 (str(profile_id),),
             ).fetchone()
         if not row:
-            return {"status": "READY", "reason": "", "run_id": "", "updated_at": ""}
-        return {"status": str(row[0]), "reason": str(row[1]), "run_id": str(row[2]), "updated_at": str(row[3])}
+            return {"status": "READY", "reason": "", "run_id": "", "updated_at": "", "cooldown_until": ""}
+        return {
+            "status": str(row[0]),
+            "reason": str(row[1]),
+            "run_id": str(row[2]),
+            "updated_at": str(row[3]),
+            "cooldown_until": str(row[4] if len(row) > 4 and row[4] else ""),
+        }
 
     def snapshot(self, profile_id: str) -> dict[str, Any]:
         return {"daily": self.daily_totals(profile_id), "risk": self.risk_status(profile_id)}
@@ -255,8 +267,15 @@ class AutomationSafetyStore:
         profile_id = str(profile_id)
         risk = self.risk_status(profile_id)
         if risk["status"] == "RATE_LIMITED":
+            cooldown_until = risk.get("cooldown_until", "")
+            if cooldown_until:
+                try:
+                    if datetime.now().astimezone() < datetime.fromisoformat(cooldown_until):
+                        return None, dict(config), ActionDecision(False, f"账号限流冷却中，需等待至 {cooldown_until}")
+                except Exception:
+                    pass
             self.resume(profile_id)
-            risk = {"status": "READY", "reason": "", "run_id": "", "updated_at": ""}
+            risk = {"status": "READY", "reason": "", "run_id": "", "updated_at": "", "cooldown_until": ""}
         if risk["status"] in _RISK_STATES | {"PAUSED"}:
             return None, dict(config), ActionDecision(False, f"账号需人工处理：{risk['status']} {risk['reason']}")
         daily = self.daily_totals(profile_id)
@@ -375,15 +394,19 @@ class AutomationSafetyStore:
                             f"UPDATE automation_safety_daily SET {column}={column}+?, updated_at=? WHERE profile_id=? AND metric_date=?",
                             (value, now, str(profile_id), day),
                         )
-            if status in _RISK_STATES:
+            if status in _RISK_STATES | {"RATE_LIMITED"}:
+                cooldown_until = ""
+                if status == "RATE_LIMITED":
+                    cooldown_secs = max(1800, int(result.get("retry_after_seconds") or 1800))
+                    cooldown_until = (datetime.now().astimezone() + timedelta(seconds=cooldown_secs)).isoformat()
                 db.execute(
                     """
-                    INSERT INTO automation_safety_risks(profile_id,status,reason,run_id,updated_at)
-                    VALUES(?,?,?,?,?)
+                    INSERT INTO automation_safety_risks(profile_id,status,reason,run_id,updated_at,cooldown_until)
+                    VALUES(?,?,?,?,?,?)
                     ON CONFLICT(profile_id) DO UPDATE SET
-                        status=excluded.status, reason=excluded.reason, run_id=excluded.run_id, updated_at=excluded.updated_at
+                        status=excluded.status, reason=excluded.reason, run_id=excluded.run_id, updated_at=excluded.updated_at, cooldown_until=excluded.cooldown_until
                     """,
-                    (str(profile_id), status, str(result.get("error") or "")[:500], str(run_id), now),
+                    (str(profile_id), status, str(result.get("error") or "")[:500], str(run_id), now, cooldown_until),
                 )
             # 自动修剪 30 天以前的旧动作历史明细，防止 SQLite 数据库无限膨胀
             try:

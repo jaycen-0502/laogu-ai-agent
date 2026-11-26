@@ -330,9 +330,17 @@ func (m *ClashManager) buildMihomoNodeConfig(key string, node map[string]interfa
 		"allow-lan":           false,
 		"mode":                "rule",
 		"log-level":           "warning",
-		"ipv6":                true,
+		"ipv6":                false,
 		"unified-delay":       true,
 		"tcp-concurrent":      false,
+		"dns": map[string]interface{}{
+			"enable":             true,
+			"ipv6":               false,
+			"enhanced-mode":      "fake-ip",
+			"respect-rules":      true,
+			"nameserver":         []interface{}{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
+			"proxy-server-nameserver": []interface{}{"1.1.1.1", "8.8.8.8"},
+		},
 		"proxies":             []interface{}{node},
 		"proxy-groups": []interface{}{
 			map[string]interface{}{

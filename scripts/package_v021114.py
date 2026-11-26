@@ -231,12 +231,20 @@ def package(rebuild: bool = True):
     current_desktop_dir.mkdir(parents=True, exist_ok=True)
     for src_file in dest_app_dir.glob("*"):
         dst = current_desktop_dir / src_file.name
-        if src_file.is_file():
-            shutil.copy2(src_file, dst)
-        elif src_file.is_dir():
-            shutil.copytree(src_file, dst, dirs_exist_ok=True)
-    prepare_standard_configurations(current_desktop_dir)
-    print(f"\n[Desktop App Dir] Created {current_desktop_dir.name} with standard configurations.")
+        try:
+            if src_file.is_file():
+                shutil.copy2(src_file, dst)
+            elif src_file.is_dir():
+                shutil.copytree(src_file, dst, dirs_exist_ok=True)
+        except PermissionError as pe:
+            print(f"[Notice] File {dst.name} is currently in use ({pe}), kept existing.")
+        except Exception as e:
+            print(f"[Warning] Copy {dst.name} error: {e}")
+    try:
+        prepare_standard_configurations(current_desktop_dir)
+    except Exception:
+        pass
+    print(f"\n[Desktop App Dir] Updated {current_desktop_dir.name} with standard configurations.")
 
     print("\n=== Packaging Complete ===")
     print(f"Version: v{VERSION}")

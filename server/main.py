@@ -41,9 +41,9 @@ from .telegram_translation_api import register_telegram_translation_routes
 from .task_proposal_service import AITaskProposalService
 from .control_api import register_control_routes
 from .command_api import COMMAND_LEASE_SECONDS, COMMAND_STATUSES, register_command_routes, store_credential_probe
-from .models import AIImage, AIProvider, AIUsage, Account, Activity, Agent, AgentEngineGrant, AgentToken, AppRelease, AuditLog, AutomationMetric, Command, CredentialCapability, Invitation, License, LicenseCheck, LicenseDevice, LicenseRevocation, Profile, Script, ScriptVersion, Task, TelegramBotBinding, User, UserAIPolicy, Workspace, now
+from .models import AIImage, AIProvider, AIUsage, Account, Activity, Agent, AgentEngineGrant, AgentToken, AppRelease, AuditLog, AutomationMetric, Command, CredentialCapability, Invitation, License, LicenseCheck, LicenseDevice, LicenseRevocation, Profile, Script, ScriptVersion, StudioVisitedTarget, Task, TelegramBotBinding, User, UserAIPolicy, Workspace, new_studio_token, now
 from .remote_license_api import register_remote_license_routes
-from .dedup_api import register_dedup_routes
+from .dedup_api import CLAIM_TTL_MINUTES, CONFIRM_TTL_DAYS, prune_expired_batch, register_dedup_routes
 from .ai_routing_api import register_ai_routing_routes
 from .offline_access import issue_agent_offline_access
 from .proxy_converter import render_vless_reality_yaml
@@ -72,13 +72,13 @@ def _dt(value):
     return value.isoformat() if value else None
 
 
-def _agent_dict(item: Agent, settings: ServerSettings) -> dict:
+def _agent_dict(item: Agent, settings: ServerSettings, *, synced_profile_count: int | None = None) -> dict:
     last = item.last_heartbeat
     if last is not None and last.tzinfo is None:
         last = last.replace(tzinfo=timezone.utc)
     online = bool(last and datetime.now(timezone.utc) - last.astimezone(timezone.utc) <= timedelta(seconds=settings.agent_offline_seconds))
     visible_status = "DELETED" if item.status == "DELETED" else ("ONLINE" if online else "OFFLINE")
-    return {"agent_id": item.id, "workspace_id": item.workspace_id, "agent_name": item.agent_name, "machine_name": item.machine_name, "client_version": item.client_version, "status": visible_status, "last_heartbeat": _dt(item.last_heartbeat), "profile_count": item.profile_count, "running_task_count": item.running_task_count, "binding_status": "BOUND" if item.bound_device_id else "UNBOUND", "bound_ip": item.bound_ip, "last_ip": item.last_ip, "ip_country": item.ip_country or "UNKNOWN"}
+    return {"agent_id": item.id, "workspace_id": item.workspace_id, "agent_name": item.agent_name, "machine_name": item.machine_name, "client_version": item.client_version, "status": visible_status, "last_heartbeat": _dt(item.last_heartbeat), "profile_count": item.profile_count, "synced_profile_count": item.profile_count if synced_profile_count is None else synced_profile_count, "running_task_count": item.running_task_count, "binding_status": "BOUND" if item.bound_device_id else "UNBOUND", "bound_ip": item.bound_ip, "last_ip": item.last_ip, "ip_country": item.ip_country or "UNKNOWN"}
 
 
 def _request_ip_country(request: Request) -> str:
@@ -169,14 +169,16 @@ def _invitation_dict(item: Invitation, workspace_name: str = "") -> dict:
     }
 
 
-def _profile_dict(item: Profile, account: Account | None = None) -> dict:
+def _profile_dict(item: Profile, account: Account | None = None, *, agent_online: bool | None = None) -> dict:
+    visible_browser_status = "OFFLINE" if (agent_online is False and item.status == "RUNNING") else item.status
     return {
         "profile_id": item.profile_id,
         "profile_record_id": item.id,
         "agent_id": item.agent_id,
         "workspace_id": item.workspace_id,
         "instance_id": item.instance_id,
-        "browser_status": item.status,
+        "browser_status": visible_browser_status,
+        "raw_browser_status": item.status,
         "x_username": item.x_username,
         "x_account_id": item.x_account_id,
         "login_status": account.login_status if account else "UNKNOWN",
@@ -298,13 +300,36 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
     )
     app.state.telegram_manager = telegram_manager
 
+    dedup_prune_task: asyncio.Task[None] | None = None
+
+    async def _periodic_dedup_prune() -> None:
+        while True:
+            try:
+                await asyncio.sleep(3600)
+                with SessionLocal() as maintenance_db:
+                    prune_expired_batch(maintenance_db, batch_size=1000)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOGGER.warning("Background dedup prune skipped: %s", exc)
+
     @app.on_event("startup")
     async def start_telegram_manager() -> None:
+        nonlocal dedup_prune_task
         telegram_manager.start()
+        dedup_prune_task = asyncio.create_task(_periodic_dedup_prune())
 
     @app.on_event("shutdown")
     async def stop_telegram_manager() -> None:
+        nonlocal dedup_prune_task
         telegram_manager.stop()
+        if dedup_prune_task is not None:
+            dedup_prune_task.cancel()
+            try:
+                await dedup_prune_task
+            except asyncio.CancelledError:
+                pass
+            dedup_prune_task = None
     analysis_service = AIAnalysisService(ai_service)
     writing_service = AIWritingService(analysis_service)
     task_proposal_service = AITaskProposalService(analysis_service)
@@ -330,14 +355,15 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
             declared_length = int(length) if length else None
         except ValueError:
             return secure_response(400, "Invalid Content-Length")
-        request_limit = (
-            settings.app_update_max_bytes
-            if (
-                request.url.path in {"/api/v1/admin/releases/publish", "/api/admin/releases/publish"}
-                or request.url.path.endswith("/admin/releases/publish")
-            )
-            else settings.max_request_bytes
-        )
+        if (
+            request.url.path in {"/api/v1/admin/releases/publish", "/api/admin/releases/publish"}
+            or request.url.path.endswith("/admin/releases/publish")
+        ):
+            request_limit = settings.app_update_max_bytes
+        elif request.url.path == "/api/admin/engine/publish":
+            request_limit = max(settings.max_request_bytes, 16 * 1024 * 1024)
+        else:
+            request_limit = settings.max_request_bytes
         if declared_length is not None and declared_length > request_limit:
             return secure_response(413, "Request payload too large")
         if request.method in {"POST", "PUT", "PATCH"} and "application/json" in request.headers.get("content-type", "").lower():
@@ -546,6 +572,16 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
             raise HTTPException(status_code=403, detail="此 Agent Token 已绑定其他电脑，不能共用")
         token.last_used_at = now(); db.commit()
         return agent
+
+    def current_user_or_agent(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+        db: Session = Depends(get_db),
+    ) -> User | Agent:
+        raw = _bearer(authorization)
+        if raw.startswith("lag_"):
+            return current_agent(request=request, authorization=authorization, db=db)
+        return current_user(request=request, authorization=authorization, db=db)
 
     def require_agent_manager(request: Request, db: Session, user: User, agent: Agent) -> None:
         if user.role == "ADMIN" or (user.role == "OWNER" and user.workspace_id == agent.workspace_id):
@@ -818,6 +854,33 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
         if paged_response: return paged(db, query, _workspace_dict, page=page, page_size=page_size)
         return [{"id": item.id, "name": item.name, "status": item.status} for item in db.scalars(query)]
 
+    def _workspace_dedup_stats(db: Session, workspace_id: str) -> dict:
+        now_utc = datetime.now(timezone.utc)
+        rows = list(db.execute(
+            select(StudioVisitedTarget.status, StudioVisitedTarget.expires_at).where(
+                StudioVisitedTarget.workspace_id == workspace_id
+            )
+        ).all())
+        confirmed = 0
+        claimed = 0
+        expired = 0
+        for row_status, row_exp in rows:
+            exp_utc = _aware(row_exp) if row_exp is not None else None
+            if exp_utc is not None and exp_utc <= now_utc:
+                expired += 1
+            elif row_status == "CONFIRMED":
+                confirmed += 1
+            elif row_status == "CLAIMED":
+                claimed += 1
+        return {
+            "active_confirmed_count": confirmed,
+            "active_claimed_count": claimed,
+            "expired_count": expired,
+            "total_count": len(rows),
+            "retention_days": CONFIRM_TTL_DAYS,
+            "claim_ttl_minutes": CLAIM_TTL_MINUTES,
+        }
+
     @app.get("/api/workspaces/{workspace_id}")
     def workspace_detail(workspace_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
         item = db.get(Workspace, workspace_id)
@@ -829,6 +892,7 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
             "profile_count": int(db.scalar(select(func.count(Profile.id)).where(Profile.workspace_id == item.id)) or 0),
             "account_count": int(db.scalar(select(func.count(Account.id)).where(Account.workspace_id == item.id)) or 0),
             "task_count": int(db.scalar(select(func.count(Task.id)).where(Task.workspace_id == item.id)) or 0),
+            "dedup_stats": _workspace_dedup_stats(db, item.id),
         }
 
     @app.patch("/api/workspaces/{workspace_id}")
@@ -842,6 +906,44 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
             item.status = body.status.upper()
         db.commit(); audit(db, request, action="WORKSPACE_UPDATE", result="SUCCESS", user_id=user.id, workspace_id=item.id, resource_type="workspace", resource_id=item.id)
         return _workspace_dict(item)
+
+    @app.post("/api/workspaces/{workspace_id}/studio-token/rotate")
+    def rotate_workspace_studio_token(workspace_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        item = db.get(Workspace, workspace_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        if user.role not in {"ADMIN", "OWNER"} or (user.role != "ADMIN" and user.workspace_id != item.id):
+            deny(request, db, action="WORKSPACE_TOKEN_ROTATE", user=user)
+        item.studio_token = new_studio_token()
+        db.commit()
+        audit(db, request, action="WORKSPACE_TOKEN_ROTATE", result="SUCCESS", user_id=user.id, workspace_id=item.id, resource_type="workspace", resource_id=item.id)
+        return _workspace_dict(item)
+
+    @app.get("/api/workspaces/{workspace_id}/dedup-stats")
+    def workspace_dedup_stats(workspace_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        item = db.get(Workspace, workspace_id)
+        if not item or (user.role != "ADMIN" and user.workspace_id != item.id):
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        return {"workspace_id": item.id, "workspace_name": item.name} | _workspace_dedup_stats(db, item.id)
+
+    @app.post("/api/workspaces/{workspace_id}/dedup-prune")
+    def prune_workspace_dedup(workspace_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+        item = db.get(Workspace, workspace_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        if user.role not in {"ADMIN", "OWNER"} or (user.role != "ADMIN" and user.workspace_id != item.id):
+            deny(request, db, action="WORKSPACE_DEDUP_PRUNE", user=user)
+        now_utc = datetime.now(timezone.utc)
+        rows = list(db.scalars(select(StudioVisitedTarget).where(StudioVisitedTarget.workspace_id == item.id)))
+        deleted = 0
+        for row in rows:
+            exp_utc = _aware(row.expires_at) if row.expires_at is not None else None
+            if exp_utc is not None and exp_utc <= now_utc:
+                db.delete(row)
+                deleted += 1
+        db.commit()
+        audit(db, request, action="WORKSPACE_DEDUP_PRUNE", result="SUCCESS", user_id=user.id, workspace_id=item.id, resource_type="workspace", resource_id=item.id, message=f"deleted={deleted}")
+        return {"ok": True, "workspace_id": item.id, "deleted": deleted, "stats": _workspace_dedup_stats(db, item.id)}
 
     @app.get("/api/users")
     def list_users(q: str = "", include_deleted: bool = False, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), paged_response: bool = Query(False, alias="paged"), user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -1160,11 +1262,15 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
         if q.strip(): query = query.where(Agent.agent_name.ilike(f"%{q.strip()}%"))
         query = query.order_by(Agent.created_at.desc())
         items = list(db.scalars(query))
+        synced_counts = {
+            agent_id: int(total)
+            for agent_id, total in db.execute(select(Profile.agent_id, func.count(Profile.id)).group_by(Profile.agent_id)).all()
+        }
         if status.strip(): items = [item for item in items if _agent_dict(item, settings)["status"] == status.upper()]
         if paged_response:
             total = len(items); offset = (max(1, page) - 1) * min(100, max(1, page_size)); size = min(100, max(1, page_size))
-            return {"items": [_agent_dict(item, settings) for item in items[offset:offset + size]], "page": page, "page_size": size, "total": total, "pages": (total + size - 1) // size}
-        return [_agent_dict(item, settings) for item in items]
+            return {"items": [_agent_dict(item, settings, synced_profile_count=synced_counts.get(item.id, 0)) for item in items[offset:offset + size]], "page": page, "page_size": size, "total": total, "pages": (total + size - 1) // size}
+        return [_agent_dict(item, settings, synced_profile_count=synced_counts.get(item.id, 0)) for item in items]
 
     @app.get("/api/agents/{agent_id}")
     def agent_detail(agent_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -1173,8 +1279,11 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
             if item:
                 audit(db, request, action="AGENT_READ", result="DENIED", user_id=user.id, workspace_id=user.workspace_id, resource_type="agent", resource_id=agent_id, message="Agent not found")
             raise HTTPException(status_code=404, detail="Agent not found")
-        return _agent_dict(item, settings) | {
-            "profiles": [_profile_dict(profile, db.scalar(select(Account).where(Account.agent_id == item.id, Account.profile_id == profile.profile_id))) for profile in db.scalars(select(Profile).where(Profile.agent_id == item.id))],
+        agent_profiles = list(db.scalars(select(Profile).where(Profile.agent_id == item.id)))
+        base = _agent_dict(item, settings, synced_profile_count=len(agent_profiles))
+        agent_online = (base["status"] == "ONLINE") if item.last_heartbeat else None
+        return base | {
+            "profiles": [_profile_dict(profile, db.scalar(select(Account).where(Account.agent_id == item.id, Account.profile_id == profile.profile_id)), agent_online=agent_online) for profile in agent_profiles],
             "accounts": [_account_dict(account) for account in db.scalars(select(Account).where(Account.agent_id == item.id))],
             "recent_tasks": [_task_dict(task) for task in db.scalars(select(Task).where(Task.agent_id == item.id).order_by(Task.created_at.desc()).limit(20))],
             "recent_activities": [_activity_dict(activity) for activity in db.scalars(select(Activity).where(Activity.agent_id == item.id).order_by(Activity.timestamp.desc()).limit(20))],
@@ -1262,7 +1371,11 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
         query = query.order_by(Profile.profile_id)
         records = list(db.scalars(query))
         accounts_by_key = {(account.agent_id, account.profile_id): account for account in db.scalars(select(Account)) if user.role == "ADMIN" or account.workspace_id == user.workspace_id}
-        serialized = [_profile_dict(item, accounts_by_key.get((item.agent_id, item.profile_id))) for item in records]
+        agent_online_by_id = {
+            agent.id: (_agent_dict(agent, settings)["status"] == "ONLINE") if agent.last_heartbeat else None
+            for agent in db.scalars(select(Agent) if user.role == "ADMIN" else select(Agent).where(Agent.workspace_id == user.workspace_id))
+        }
+        serialized = [_profile_dict(item, accounts_by_key.get((item.agent_id, item.profile_id)), agent_online=agent_online_by_id.get(item.agent_id)) for item in records]
         if status.strip(): serialized = [item for item in serialized if status.upper() in {item["browser_status"], item["login_status"], item["account_status"]}]
         if paged_response:
             size = min(100, max(1, page_size)); offset = (max(1, page) - 1) * size; total = len(serialized)
@@ -1425,6 +1538,7 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
         app,
         get_db=get_db,
         current_user=current_user,
+        agent_offline_seconds=settings.agent_offline_seconds,
     )
     register_ai_provider_routes(
         app,
@@ -1515,7 +1629,13 @@ def create_app(database_url: str | None = None, settings: ServerSettings | None 
         deny=deny,
     )
     register_dedup_routes(app, get_db=get_db)
-    register_ai_routing_routes(app, get_db=get_db, current_user=current_user)
+    register_ai_routing_routes(
+        app,
+        get_db=get_db,
+        current_user=current_user,
+        current_agent=current_agent,
+        current_user_or_agent=current_user_or_agent,
+    )
 
     return app
 

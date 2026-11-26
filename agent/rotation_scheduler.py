@@ -228,8 +228,9 @@ class GroupRotationRunner:
             safety = getattr(self.controller, "automation_safety", None)
             if safety is not None:
                 today_snap = safety.snapshot(profile_id) or {}
-                processed = max(0, int(today_snap.get("processed_count", 0)))
-                follows = max(0, int(today_snap.get("follows", 0)))
+                daily_snap = today_snap.get("daily") if isinstance(today_snap.get("daily"), dict) else today_snap
+                processed = max(0, int(daily_snap.get("processed_count", 0)))
+                follows = max(0, int(daily_snap.get("follows", 0)))
             else:
                 processed = 0
                 follows = 0

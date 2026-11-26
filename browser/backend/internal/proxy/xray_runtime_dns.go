@@ -33,19 +33,9 @@ func parseDnsConfig(raw string) map[string]interface{} {
 	if err != nil || len(addresses) == 0 {
 		return nil
 	}
-	hasLocalhost := false
-	for _, a := range addresses {
-		if strings.EqualFold(a, "localhost") {
-			hasLocalhost = true
-			break
-		}
-	}
 	servers := make([]interface{}, len(addresses))
 	for i, s := range addresses {
 		servers[i] = s
-	}
-	if !hasLocalhost {
-		servers = append(servers, "localhost")
 	}
 	return withXrayDNSRefreshPolicy(map[string]interface{}{"servers": servers})
 }

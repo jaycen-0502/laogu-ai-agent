@@ -2043,8 +2043,8 @@ def test_cdp_timezone_override_engine_execution():
     assert "Emulation.setLocaleOverride" in method_args
     assert method_args["Emulation.setLocaleOverride"]["locale"] == "ja-JP"
     assert "Emulation.setGeolocationOverride" in method_args
-    assert method_args["Emulation.setGeolocationOverride"]["latitude"] == 35.6762
-    assert method_args["Emulation.setGeolocationOverride"]["longitude"] == 139.6503
+    assert 35.63 <= method_args["Emulation.setGeolocationOverride"]["latitude"] <= 35.72
+    assert 139.60 <= method_args["Emulation.setGeolocationOverride"]["longitude"] <= 139.70
     assert getattr(mock_page, "_cdp_timezone_attached") is True
 
     # Case 3: 二次调用幂等性（已有 _cdp_timezone_attached 时跳过）
@@ -2072,7 +2072,7 @@ def test_cdp_timezone_override_engine_execution():
     assert method_args2["Emulation.setTimezoneOverride"]["timezoneId"] == "America/New_York"
     assert method_args2["Emulation.setLocaleOverride"]["locale"] == "en-US"
     assert "Emulation.setGeolocationOverride" in method_args2
-    assert method_args2["Emulation.setGeolocationOverride"]["latitude"] == 40.7128
+    assert 40.67 <= method_args2["Emulation.setGeolocationOverride"]["latitude"] <= 40.76
 
     # Case 5: 验证引擎全局缓存：后续新页面直接复用探测结果，不再二次发起网络请求
     mock_page3 = MagicMock()
@@ -2206,7 +2206,7 @@ def test_ensure_video_stream_blocking_execution():
     mock_cdp.send.assert_any_call("Network.enable")
     mock_cdp.send.assert_any_call(
         "Network.setBlockedURLs",
-        {"urls": ["*://video.twimg.com/*", "*.mp4*", "*.m3u8*", "*.ts*"]},
+        {"urls": ["*://video.twimg.com/*", "*.mp4*", "*.m3u8*"]},
     )
     # 验证 route 调用
     assert mock_page.route.call_count == 1

@@ -333,6 +333,18 @@ def sync_engine_from_server(server_client, cache_dir: str | os.PathLike[str], en
         raise EngineUpdateError("Server returned an invalid engine manifest")
     digest = str(manifest.get("sha256") or "").lower()
     state = read_engine_state(cache_dir, engine_id)
+
+    # 保护更高版本的本地引擎，杜绝云端旧版本降级覆盖本地新版本
+    server_ver = str(manifest.get("version") or "").strip()
+    active_ver = str(state.get("active_version") or "").strip()
+    if server_ver and active_ver:
+        try:
+            from packaging import version as pkg_version
+            if pkg_version.parse(active_ver) > pkg_version.parse(server_ver):
+                return False
+        except Exception:
+            pass
+
     if state.get("active_sha256") == digest:
         root = _engine_root(cache_dir, engine_id)
         active = _safe_cached_path(root, str(state.get("active_path") or ""))

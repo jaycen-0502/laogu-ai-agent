@@ -7,6 +7,7 @@ and Control Center Compatibility.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 import hashlib
@@ -20,8 +21,24 @@ import re
 import threading
 import time
 from typing import Any
+import ssl
 from urllib.parse import quote
 import urllib.request
+import urllib.error
+import sys
+
+
+def _safe_engine_log(msg: str) -> None:
+    """安全输出日志，杜绝 Windows 控制台 GBK 编码下 emoji 报 UnicodeEncodeError"""
+    try:
+        print(msg)
+    except Exception:
+        try:
+            encoding = getattr(sys.stdout, "encoding", "utf-8") or "utf-8"
+            safe_msg = msg.encode(encoding, errors="backslashreplace").decode(encoding, errors="replace")
+            print(safe_msg)
+        except Exception:
+            pass
 
 from agent.cloud_dedup import (
     _sync_cloud_claim_target,
@@ -44,38 +61,315 @@ from agent.telegram_notifier import TelegramNotifier
 # credentials are supplied directly through environment variables.
 REMOTE_CONFIG_URL = os.environ.get("ROUTER_CONFIG_URL", "").strip()
 
+_ROUTER_CONFIG_CACHE: dict = {}
+_ROUTER_CONFIG_CACHE_TIME: float = 0.0
+
+
+def _get_direct_urllib_opener() -> urllib.request.OpenerDirector:
+    """构建优先走本地系统代理 (V2RayN / 127.0.0.1:10809) 的 HTTP/HTTPS 打开器"""
+    ctx = ssl._create_unverified_context() if hasattr(ssl, "_create_unverified_context") else None
+    proxies = urllib.request.getproxies()
+    if not proxies or not any(k in proxies for k in ("http", "https", "all")):
+        proxies = {
+            "http": "http://127.0.0.1:10809",
+            "https": "http://127.0.0.1:10809",
+        }
+    handlers: list[Any] = [urllib.request.ProxyHandler(proxies)]
+    if ctx:
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(*handlers)
+
+
+def sanitize_chat_output(text: str) -> str:
+    """清洗 AI 聊天生成内容，剥离思考标签、思维推导前缀及机器特征"""
+    if not text:
+        return ""
+    cleaned = text.strip()
+    if "<think>" in cleaned and "</think>" in cleaned:
+        cleaned = cleaned.split("</think>", 1)[1].strip()
+    elif "<think>" in cleaned:
+        cleaned = cleaned.split("<think>", 1)[0].strip()
+
+    thought_markers = ["我们需要", "根据要求", "用户要求", "思考过程", "分析如下", "下面是", "回复如下", "可以写：", "可以写:", "We need", "Output ONLY", "Output only"]
+    if any(tm in cleaned for tm in thought_markers):
+        # 寻找引号中的日文/中文核心短句
+        quoted = re.findall(r'["“「]([^"”」]{6,80})["”」]', cleaned)
+        if quoted:
+            cjk_quotes = [q for q in quoted if re.search(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]', q)]
+            if cjk_quotes:
+                cleaned = cjk_quotes[-1]
+        else:
+            lines = [l.strip() for l in cleaned.replace("。", "。\n").split("\n") if l.strip()]
+            for l in reversed(lines):
+                if not any(k in l for k in ["我们需要", "用户要求", "要求：", "任务：", "可以写", "We need", "Output"]) and len(l) >= 6:
+                    cleaned = l
+                    break
+        if "可以写：" in cleaned or "可以写:" in cleaned:
+            cleaned = cleaned.split("可以写")[-1].lstrip("：: \t")
+
+    return cleaned.strip("\"'「」“” ")
+
+
+def _call_openai_compatible_api(
+    base_url: str,
+    api_key: str,
+    models: list[str],
+    messages: list[dict[str, str]],
+    max_tokens: int = 350,
+    temperature: float = 0.85,
+    timeout: int = 5,
+) -> str:
+    """标准 OpenAI 兼容接口调用器，支持双路由自适应与直连网络容错"""
+    if not base_url or not api_key:
+        return ""
+    clean_base = base_url.rstrip("/")
+    if clean_base.endswith("/chat/completions"):
+        endpoints_to_try = [clean_base]
+    elif clean_base.endswith("/v1"):
+        endpoints_to_try = [f"{clean_base}/chat/completions", f"{clean_base[:-3]}/chat/completions"]
+    else:
+        endpoints_to_try = [f"{clean_base}/chat/completions", f"{clean_base}/v1/chat/completions"]
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "Originator": "codex_cli_rs",
+        "User-Agent": "codex_cli_rs/0.101.0 (Mac OS; arm64)",
+        "Version": "0.101.0",
+        "Accept": "application/json",
+        "Connection": "keep-alive"
+    }
+
+    opener = _get_direct_urllib_opener()
+    for model in models:
+        target_tokens = max_tokens
+        m_low = str(model).lower()
+        if any(k in m_low for k in ["flash", "r1", "reasoner", "thinking"]):
+            if target_tokens < 350:
+                target_tokens = 350
+
+        for ep in endpoints_to_try:
+            try:
+                payload = {
+                    "model": model,
+                    "messages": messages,
+                    "max_tokens": target_tokens,
+                    "temperature": temperature,
+                }
+                req = urllib.request.Request(
+                    ep,
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers=headers,
+                    method="POST"
+                )
+                with opener.open(req, timeout=timeout) as response:
+                    if response.status == 200:
+                        res_data = json.loads(response.read().decode("utf-8"))
+                        choices = res_data.get("choices", [])
+                        if choices:
+                            choice = choices[0]
+                            msg = choice.get("message") or {}
+                            text = choice.get("content", "") or msg.get("content", "")
+                            if not text:
+                                text = msg.get("reasoning_content") or msg.get("reasoning") or choice.get("text", "")
+                            cleaned = sanitize_chat_output(text)
+                            if cleaned:
+                                return cleaned
+            except urllib.error.HTTPError as he:
+                if he.code in (404, 502, 503):
+                    continue
+                break
+            except (TimeoutError, urllib.error.URLError):
+                # 宿主直连中转站网络不通（如无国际代理或超时），快速熔断退出并切换至控制中心云端路由
+                return ""
+            except Exception:
+                continue
+    return ""
+
+
+def _resolve_router_server_url() -> str:
+    return (
+        os.environ.get("ROUTER_SERVER_URL")
+        or os.environ.get("SERVER_URL")
+        or os.environ.get("LAOGU_SERVER_URL")
+        or "https://api.jaycwl.org"
+    ).rstrip("/")
+
+
+def _get_agent_auth_headers() -> dict[str, str]:
+    """读取本机绑定节点凭证（AgentToken + Device-ID），用于安全鉴权访问服务端 AI 通道。"""
+    env_token = os.environ.get("LAOGU_AGENT_TOKEN", "").strip()
+    env_device = os.environ.get("LAOGU_DEVICE_ID", "").strip()
+    if env_token:
+        headers = {"Authorization": f"Bearer {env_token}"}
+        if env_device:
+            headers["X-Laogu-Device-ID"] = env_device
+        return headers
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("LAOGU_ALLOW_DISK_CREDENTIALS_IN_TESTS"):
+        return {}
+    try:
+        from agent.config import load_settings
+        from agent.device_identity import current_device_id
+        from agent.server_client import CredentialStore
+
+        settings = load_settings()
+        cred_path = getattr(settings, "agent_credentials_file", None)
+        if cred_path and Path(cred_path).exists():
+            creds = CredentialStore(cred_path).load()
+            token = str(creds.get("agent_token") or "").strip()
+            if token:
+                device_id = str(creds.get("device_id") or current_device_id() or "").strip()
+                headers = {"Authorization": f"Bearer {token}"}
+                if device_id:
+                    headers["X-Laogu-Device-ID"] = device_id
+                return headers
+    except Exception:
+        pass
+    return {}
+
+
+def _call_backend_ai_generation(endpoint_name: str, payload: dict, timeout: int = 20) -> str:
+    """通过控制中心服务端云端路由执行 AI 任务（携带 AgentToken 鉴权，异常自动回退直连）"""
+    opener = _get_direct_urllib_opener()
+    server_candidate = _resolve_router_server_url()
+    clean_ep = endpoint_name.lstrip("/")
+    if clean_ep == "agent/ai/generate" or clean_ep.startswith("api/"):
+        path = clean_ep if clean_ep.startswith("api/") else f"api/{clean_ep}"
+    else:
+        path = f"api/x/{clean_ep}"
+    target_url = f"{server_candidate}/{path}"
+    req_data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req_headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        **_get_agent_auth_headers(),
+    }
+
+    # 1. 优先使用本地代理（V2RayN / 127.0.0.1:10809）
+    try:
+        req = urllib.request.Request(target_url, data=req_data, headers=req_headers, method="POST")
+        with opener.open(req, timeout=timeout) as res:
+            if res.status == 200:
+                data = json.loads(res.read().decode("utf-8"))
+                text = (data.get("text") or "").strip()
+                cleaned = sanitize_chat_output(text)
+                if cleaned:
+                    return cleaned
+    except Exception:
+        # 2. 若代理阻断或未开启，自动回退直连网络容灾
+        try:
+            ctx = ssl._create_unverified_context() if hasattr(ssl, "_create_unverified_context") else None
+            handlers: list[Any] = [urllib.request.ProxyHandler({})]
+            if ctx:
+                handlers.append(urllib.request.HTTPSHandler(context=ctx))
+            direct_opener = urllib.request.build_opener(*handlers)
+            req = urllib.request.Request(target_url, data=req_data, headers=req_headers, method="POST")
+            with direct_opener.open(req, timeout=timeout) as res:
+                if res.status == 200:
+                    data = json.loads(res.read().decode("utf-8"))
+                    text = (data.get("text") or "").strip()
+                    cleaned = sanitize_chat_output(text)
+                    if cleaned:
+                        return cleaned
+        except Exception:
+            pass
+    return ""
+
 
 def fetch_remote_router_config() -> dict:
-    """从 VPS 远程配置中心拉取最新 API Key、Base URL 与 Model 列表"""
+    """从 Web 后台安全端点拉取可用模型列表（密钥留存服务端，绝不拉取明文 API Key，带 60s 内存缓存）"""
+    global _ROUTER_CONFIG_CACHE, _ROUTER_CONFIG_CACHE_TIME
+    now_ts = time.time()
+    if _ROUTER_CONFIG_CACHE and (now_ts - _ROUTER_CONFIG_CACHE_TIME < 60):
+        return _ROUTER_CONFIG_CACHE
+
+    opener = _get_direct_urllib_opener()
+
+    # 1. 如果指定了独立本地/内网自定义路由配置地址（不含服务端密钥接口）
     if REMOTE_CONFIG_URL:
         try:
-            if not REMOTE_CONFIG_URL.lower().startswith("https://"):
-                raise ValueError("ROUTER_CONFIG_URL must use HTTPS")
             req = urllib.request.Request(
                 REMOTE_CONFIG_URL,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
             )
-            with urllib.request.urlopen(req, timeout=4) as response:
+            with opener.open(req, timeout=4) as response:
                 if response.status == 200:
                     raw_text = response.read().decode("utf-8")
                     clean_json_str = raw_text.replace("\u201c", '"').replace("\u201d", '"')
                     data = json.loads(clean_json_str)
                     if isinstance(data, dict) and data.get("api_key") and data.get("base_url"):
+                        _ROUTER_CONFIG_CACHE = data
+                        _ROUTER_CONFIG_CACHE_TIME = now_ts
                         return data
-        except Exception as err:
-            print(f"  └─ ⚠️ [远程配置中心] 暂未获取到云端最新配置/网络超时，无缝回退本地配置: {err}")
+        except Exception:
+            pass
 
-    # 🛡️ 本地保底配置
-    return {
+    # 2. 携带 AgentToken 从服务端获取已启用的模型路由元信息（不拉取明文 api_key）
+    auth_headers = _get_agent_auth_headers()
+    if not auth_headers:
+        return {}
+    server_candidate = _resolve_router_server_url()
+    models_url = f"{server_candidate}/api/agent/ai/models"
+    try:
+        req = urllib.request.Request(
+            models_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", **auth_headers},
+        )
+        with opener.open(req, timeout=4) as response:
+            if response.status == 200:
+                res_obj = json.loads(response.read().decode("utf-8"))
+                models: list[str] = []
+                default_model = str(res_obj.get("default_model") or "").strip()
+                fallback_model = str(res_obj.get("fallback_model") or "").strip()
+                if default_model:
+                    models.append(default_model)
+                if fallback_model and fallback_model not in models:
+                    models.append(fallback_model)
+                for item in (res_obj.get("data") or []):
+                    if isinstance(item, dict) and item.get("status", 1) == 1:
+                        code = str(item.get("model_code") or "").strip()
+                        if code and code not in models:
+                            models.append(code)
+                parsed = {
+                    "base_url": "",
+                    "api_key": "",
+                    "default_model": default_model,
+                    "fallback_model": fallback_model,
+                    "models": models or ["gpt-4o-mini", "deepseek-chat"],
+                }
+                _ROUTER_CONFIG_CACHE = parsed
+                _ROUTER_CONFIG_CACHE_TIME = now_ts
+                return parsed
+    except Exception:
+        pass
+
+    # 3. 本地保底配置
+    fallback_cfg = {
         "base_url": os.environ.get("ROUTER_BASE_URL", ""),
         "api_key": os.environ.get("ROUTER_API_KEY", ""),
         "models": ["gpt-5.6-terra", "gpt-5.6", "gpt-5.5", "gpt-5.4", "gpt-4o-mini"]
     }
+    _ROUTER_CONFIG_CACHE = fallback_cfg
+    _ROUTER_CONFIG_CACHE_TIME = now_ts
+    return fallback_cfg
 
 
 # 内存评论去重缓存与多线程锁（保证 asyncio.to_thread 并发安全）
 _RECENT_REPLIES_CACHE: list[str] = []
 _CACHE_LOCK = threading.Lock()
+
+
+def _detect_reply_language(text: str) -> str:
+    """根据推文字符构成自动判定语言 ('ja', 'zh', 'en')，避免跨语种违和评论"""
+    if not text:
+        return "en"
+    kana_cnt = sum(1 for ch in text if "\u3040" <= ch <= "\u30ff")
+    if kana_cnt >= 2:
+        return "ja"
+    cjk_cnt = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    if cjk_cnt >= 3:
+        return "zh"
+    return "en"
 
 
 def generate_ai_reply(
@@ -90,9 +384,11 @@ def generate_ai_reply(
     global _RECENT_REPLIES_CACHE
 
     if not tweet_text or len(tweet_text.strip()) < 5:
-        return "めっちゃ助かる"
+        return ""
 
+    lang = _detect_reply_language(tweet_text)
     remote_cfg = fetch_remote_router_config()
+    target_temp = float(temperature)
 
     API_KEY = custom_api_key or remote_cfg.get("api_key") or os.environ.get("ROUTER_API_KEY", "")
     BASE_URL = custom_base_url or remote_cfg.get("base_url") or os.environ.get("ROUTER_BASE_URL", "")
@@ -108,98 +404,231 @@ def generate_ai_reply(
         system_prompt = (
             f"{persona_system_prompt.strip()}\n\n"
             "【底层定锚执行规约】：\n"
-            "- 严格遵循上述人设与口吻。\n"
-            "- 敬语（です・ます・ございます等）完全禁止，严禁机械客服腔。\n"
-            "- 文末句号（。）绝对禁止。\n"
+            "- 严格遵循上述人设与口吻，并与推文所用语言保持一致。\n"
+            "- 严禁敬语客服腔与套话，严禁多余标签/Emoji 堆砌。\n"
             "- 20字以内地道推特日常短句，仅输出最终回复内容。"
         )
-    else:
+    elif lang == "ja":
         # 系统角色定义：日本本地 SNS 深度分析
         system_prompt = (
             "You are an expert in Japanese social media nuance. "
             "Your role is to analyze a tweet's emotion, intent, and language style, and then reply in natural, casual Japanese (タメ口). "
             "CRITICAL RULE: NEVER use polite forms or honorifics like 'です', 'ます', 'ございます', or 'でしょうか'."
         )
+    elif lang == "zh":
+        system_prompt = (
+            "你是一个真实的推特中文日常用户。"
+            "用简洁自然的中文口语回复原推文，像朋友随口搭话一样，18字以内，不要客服腔，不要句末句号或营销标签。"
+        )
+    else:
+        system_prompt = (
+            "You are a casual everyday user on X (Twitter). "
+            "Reply naturally in the same language as the post (English), max 15 words, genuine and conversational. "
+            "Never sound like customer support or a bot. Avoid hashtags and trailing periods. Output ONLY the reply text."
+        )
 
-    # 先分析，后生成
-    prompt = (
-        "以下のツイートを分析し、最適で自然なタメ口リプライを作成してください。\n\n"
-        "【分析ステップ】\n"
-        "1. 感情・ニュアンスの特定：共感、驚き、情報共有、愚痴、喜びなど、投稿者の感情を読み取る。\n"
-        "2. 返信の決定：敬語を100%排除し、相手の感情のテンションに合わせた最も適したリアルなタメ口フレーズを作成する。\n\n"
-        "【厳格な出力ルール】\n"
-        "- 敬語（です・ます・ございます等）は完全禁止。\n"
-        "- 文末の句点（。）は絶対禁止。\n"
-        "- 20文字以内のスマホ手打ちな自然なフレーズ。\n"
-        "- 余計な解説は出力せず、最終的な【返信テキストのみ】を直接出力すること。\n\n"
-        f"対象ツイート：\"{tweet_text[:300]}\""
-    )
+    if lang == "ja":
+        prompt = (
+            "以下のツイートを分析し、最適で自然なタメ口リプライを作成してください。\n\n"
+            "【分析ステップ】\n"
+            "1. 感情・ニュアンスの特定：共感、驚き、情報共有、愚痴、喜びなど、投稿者の感情を読み取る。\n"
+            "2. 返信の決定：敬語を100%排除し、相手の感情のテンションに合わせた最も適したリアルなタメ口フレーズを作成する。\n\n"
+            "【厳格な出力ルール】\n"
+            "- 敬語（です・ます・ございます等）は完全禁止。\n"
+            "- 文末の句点（。）は絶対禁止。\n"
+            "- 20文字以内のスマホ手打ちな自然なフレーズ。\n"
+            "- 余計な解説は出力せず、最終的な【返信テキストのみ】を直接出力すること。\n\n"
+            f"対象ツイート：\"{tweet_text[:300]}\""
+        )
+    else:
+        prompt = (
+            "Analyze this X post briefly and write ONE concise, human-sounding reply matching its exact language and vibe.\n"
+            "Rules: under 15 words (or 18 CJK chars), no hashtags, no quotation marks, output ONLY the reply text.\n\n"
+            f"Post: \"{tweet_text[:300]}\""
+        )
 
-    target_temp = float(temperature) if temperature and 0.1 <= float(temperature) <= 1.5 else 0.85
+    # 1. 默认优先走控制中心服务端云端隧道（中继代调，密钥100%留存服务端）
+    if not (custom_api_key and custom_base_url):
+        try:
+            backend_payload = {
+                "account_id": "comment_reply",
+                "scenario": "comment_reply",
+                "target_language": lang,
+                "persona_system_prompt": persona_system_prompt or "",
+                "target_tweet_content": tweet_text[:300],
+                "custom_model": models[0] if models else None,
+                "temperature": target_temp,
+            }
+            b_text = _call_backend_ai_generation("agent/ai/generate", backend_payload, timeout=12)
+            if b_text:
+                clean_text = b_text.strip().replace('"', '').replace('\n', ' ')
+                clean_text = re.sub(r'[。\.！!]+$', '', clean_text).strip()
+                clean_text = re.sub(r'です$', '', clean_text)
+                clean_text = re.sub(r'ます$', '', clean_text)
+                with _CACHE_LOCK:
+                    if clean_text and clean_text not in _RECENT_REPLIES_CACHE:
+                        _RECENT_REPLIES_CACHE.append(clean_text)
+                        if len(_RECENT_REPLIES_CACHE) > 50:
+                            _RECENT_REPLIES_CACHE.pop(0)
+                        _safe_engine_log(f"  └─ 🤖 [控制中心云端评论生成]: \"{clean_text}\"")
+                        return clean_text
+        except Exception as b_err:
+            _safe_engine_log(f"  └─ ⚠️ [控制中心云端评论] 异常: {b_err}")
 
+    # 2. 本地自定义 API 通道（仅当用户明确配置自定义独立 Key 时）
     if API_KEY and not API_KEY.startswith("sk-你的"):
-        endpoint = BASE_URL.rstrip("/")
-        if not endpoint.endswith("/chat/completions"):
-            if endpoint.endswith("/v1"):
-                endpoint = f"{endpoint}/chat/completions"
-            else:
-                endpoint = f"{endpoint}/v1/chat/completions"
+        try:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt}
+            ]
+            raw_text = _call_openai_compatible_api(
+                base_url=BASE_URL,
+                api_key=API_KEY,
+                models=models,
+                messages=messages,
+                max_tokens=350,
+                temperature=target_temp,
+                timeout=5,
+            )
+            if raw_text:
+                clean_text = raw_text.strip().replace('"', '').replace('\n', ' ')
+                clean_text = re.sub(r'[。\.！!]+$', '', clean_text).strip()
+                clean_text = re.sub(r'です$', '', clean_text)
+                clean_text = re.sub(r'ます$', '', clean_text)
 
-        for model in models:
-            try:
-                payload = {
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    "max_tokens": 50,
-                    "temperature": target_temp,
-                }
-                req = urllib.request.Request(
-                    endpoint,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {API_KEY}",
-                        "User-Agent": "OpenAI-Python/1.12.0 (Codex-CLI-Engine)",
-                        "Accept": "application/json",
-                        "Connection": "keep-alive"
-                    },
-                    method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    if response.status == 200:
-                        res_data = json.loads(response.read().decode("utf-8"))
-                        choices = res_data.get("choices", [])
-                        if choices:
-                            choice = choices[0]
-                            text = choice.get("content", "") if "content" in choice else choice.get("message", {}).get("content", "")
-                            clean_text = text.strip().replace('"', '').replace('\n', ' ')
+                with _CACHE_LOCK:
+                    if clean_text and clean_text not in _RECENT_REPLIES_CACHE:
+                        _RECENT_REPLIES_CACHE.append(clean_text)
+                        if len(_RECENT_REPLIES_CACHE) > 50:
+                            _RECENT_REPLIES_CACHE.pop(0)
 
-                            # 文本过滤：剔除句尾句号/感叹号及可能残留的敬语后缀[cite: 3, 4]
-                            clean_text = re.sub(r'[。\.！!]+$', '', clean_text).strip()
-                            clean_text = re.sub(r'です$', '', clean_text)
-                            clean_text = re.sub(r'ます$', '', clean_text)
+                        _safe_engine_log(f"  └─ 🤖 [AI 分析后生成平语]: \"{clean_text}\"")
+                        return clean_text
+        except Exception as err:
+            _safe_engine_log(f"  └─ ⚠️ [AI 评论] 自定义通道异常: {err}")
 
-                            # 线程安全的去重逻辑[cite: 3, 4]
-                            with _CACHE_LOCK:
-                                if clean_text and clean_text not in _RECENT_REPLIES_CACHE:
-                                    _RECENT_REPLIES_CACHE.append(clean_text)
-                                    if len(_RECENT_REPLIES_CACHE) > 50:
-                                        _RECENT_REPLIES_CACHE.pop(0)
+    # AI 生成不可用时严禁发送静态重复模板，直接返回空串由调用方安全跳过
+    return ""
 
-                                    print(f"  └─ 🤖 [AI 分析后生成平语] 模型 [{model}]: \"{clean_text}\"")
-                                    return clean_text
-            except Exception as err:
-                print(f"  └─ ⚠️ [AI 评论] 模型 [{model}] 调用异常，尝试备用模型: {err}")
 
-    # 兜底纯平语短句库[cite: 3, 4]
-    fallback_replies = [
-        "それな", "めっちゃ分かる", "まじで助かる", "ほんとこれすぎる",
-        "なるほどな", "ええなこれ", "神かよ", "ほんとそれ"
-    ]
-    return random.choice(fallback_replies)
+_RECENT_CASUAL_TWEETS_CACHE: list[str] = []
+_CASUAL_TWEET_CACHE_LOCK = threading.Lock()
+
+
+def generate_casual_tweet(
+    topic: str = "",
+    custom_api_key: str = "",
+    custom_base_url: str = "",
+    model_candidates: list[str] | str | None = None,
+    persona_system_prompt: str = "",
+    temperature: float = 0.85,
+) -> str:
+    """生成独立原创日常短推文（绝不复用回复/私信模板）"""
+    global _RECENT_CASUAL_TWEETS_CACHE
+
+    remote_cfg = fetch_remote_router_config()
+    API_KEY = custom_api_key or remote_cfg.get("api_key") or os.environ.get("ROUTER_API_KEY", "")
+    BASE_URL = custom_base_url or remote_cfg.get("base_url") or os.environ.get("ROUTER_BASE_URL", "")
+    has_local_key = bool(API_KEY and not API_KEY.startswith("sk-你的") and BASE_URL)
+    if not has_local_key and not (not custom_api_key and _get_agent_auth_headers()):
+        return ""
+
+    if isinstance(model_candidates, str) and model_candidates.strip():
+        models = [model_candidates.strip()]
+    elif isinstance(model_candidates, list) and model_candidates:
+        models = [str(m).strip() for m in model_candidates if str(m).strip()]
+    else:
+        models = remote_cfg.get("models") or ["gpt-5.6-terra", "gpt-5.5", "gpt-5.4", "gpt-4o-mini"]
+
+    lang_hint_src = f"{persona_system_prompt}\n{topic}".strip()
+    lang = _detect_reply_language(lang_hint_src) if lang_hint_src else "en"
+    clean_topic = (topic or "").strip()[:180] or "everyday life and small moments"
+
+    if not (custom_api_key and custom_base_url) and _get_agent_auth_headers():
+        try:
+            backend_payload = {
+                "account_id": "casual_tweet",
+                "scenario": "casual_tweet",
+                "target_language": lang,
+                "persona_system_prompt": persona_system_prompt or "",
+                "target_tweet_content": clean_topic,
+                "custom_model": models[0] if models else None,
+                "temperature": float(temperature),
+            }
+            b_text = _call_backend_ai_generation("agent/ai/generate", backend_payload, timeout=12)
+            if b_text:
+                clean_text = b_text.strip().strip('"').strip("'").replace("\n", " ").strip()
+                clean_text = re.sub(r"#\S+", "", clean_text).strip()
+                if lang == "ja":
+                    clean_text = re.sub(r"[。\.]+$", "", clean_text).strip()
+                with _CASUAL_TWEET_CACHE_LOCK:
+                    if clean_text and clean_text not in _RECENT_CASUAL_TWEETS_CACHE:
+                        _RECENT_CASUAL_TWEETS_CACHE.append(clean_text)
+                        if len(_RECENT_CASUAL_TWEETS_CACHE) > 30:
+                            _RECENT_CASUAL_TWEETS_CACHE.pop(0)
+                        return clean_text
+        except Exception as b_err:
+            _safe_engine_log(f"  └─ ⚠️ [控制中心云端原创推文] 异常: {b_err}")
+
+    if not API_KEY or API_KEY.startswith("sk-你的"):
+        return ""
+
+    if persona_system_prompt and persona_system_prompt.strip():
+        system_prompt = (
+            f"{persona_system_prompt.strip()}\n\n"
+            "【原创日常推文输出规则】：\n"
+            "- 这是你自己发布在时间线上的独立原创短状态（非评论他人、非私信）。\n"
+            "- 用第一人称自然表达，严禁回复腔（如'我也这么觉得''それな'）、严禁标签/Emoji堆砌、严禁客服腔。\n"
+            "- 仅输出最终推文正文（日语不超过40字，英语不超过20词，中文不超过35字）。"
+        )
+    elif lang == "ja":
+        system_prompt = (
+            "あなたはX（旧Twitter）の日常アカウント本人です。自分のタイムラインに投稿する自然な日常のつぶやきを1つだけ作成してください。"
+            "他人の投稿への返信ではなく、独り言や日常の感想としてタメ口で書いてください。ハッシュタグや文末の「。」は付けず、投稿テキストのみを出力してください。"
+        )
+    elif lang == "zh":
+        system_prompt = (
+            "你是一名真实的推特个人博主。请以第一人称写一条发在自己主页的简短日常动态，不是回复别人。"
+            "语气自然生活化，35字以内，不要标签、不要多余符号，仅输出推文正文。"
+        )
+    else:
+        system_prompt = (
+            "You are a casual everyday user posting an original 1-sentence status update on your own X timeline (NOT a reply, NOT a DM). "
+            "Keep it authentic, first-person, under 20 words, with zero hashtags and no quotes. Output ONLY the post text."
+        )
+
+    user_prompt = (
+        f"Write ONE original casual timeline post inspired by: \"{clean_topic}\".\n"
+        "Output ONLY the final post text."
+    )
+    try:
+        raw_text = _call_openai_compatible_api(
+            base_url=BASE_URL,
+            api_key=API_KEY,
+            models=models,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            max_tokens=220,
+            temperature=float(temperature),
+            timeout=6,
+        )
+        if raw_text:
+            clean_text = raw_text.strip().strip('"').strip("'").replace("\n", " ").strip()
+            clean_text = re.sub(r"#\S+", "", clean_text).strip()
+            if lang == "ja":
+                clean_text = re.sub(r"[。\.]+$", "", clean_text).strip()
+            with _CASUAL_TWEET_CACHE_LOCK:
+                if clean_text and clean_text not in _RECENT_CASUAL_TWEETS_CACHE:
+                    _RECENT_CASUAL_TWEETS_CACHE.append(clean_text)
+                    if len(_RECENT_CASUAL_TWEETS_CACHE) > 30:
+                        _RECENT_CASUAL_TWEETS_CACHE.pop(0)
+                    return clean_text
+    except Exception as err:
+        _safe_engine_log(f"  └─ ⚠️ [AI 原创发推] 生成异常: {err}")
+    return ""
 
 
 # 内存私信去重缓存与多线程锁（保证 asyncio.to_thread 并发安全）
@@ -251,60 +680,70 @@ def generate_ai_dm_icebreaker(
             "Never use pushy sales language, never include links or promotional words. Output ONLY the message text."
         )
 
-    user_prompt = f"博主 Handle: @{handle}\n"
+    user_prompt = (
+        f"Task: Generate a natural, friendly 1-sentence Twitter direct message (DM) icebreaker in polite yet warm Japanese.\n"
+        f"Target blogger handle: @{handle}\n"
+    )
     if clean_bio:
-        user_prompt += f"博主简介: {clean_bio}\n"
+        user_prompt += f"Target bio: {clean_bio}\n"
     if tweet_snippets:
-        user_prompt += f"近期动态: {tweet_snippets}\n"
-    user_prompt += "请生成一句适合作为首次私信发起交流的破冰语句："
+        user_prompt += f"Recent dynamic: {tweet_snippets}\n"
+    user_prompt += "Requirements: Under 45 Japanese characters. Output ONLY the final Japanese message without quotes or commentary."
 
+    # 1. 默认优先走控制中心服务端云端隧道（中继代调，密钥100%留存服务端）
+    if not (custom_api_key and custom_base_url):
+        try:
+            dm_hint = f"{persona_system_prompt}\n{clean_bio}\n{tweet_snippets}".strip()
+            dm_lang = _detect_reply_language(dm_hint) if dm_hint else "auto"
+            backend_payload = {
+                "account_id": handle or "default",
+                "scenario": "dm_icebreaker",
+                "target_language": dm_lang,
+                "persona_system_prompt": persona_system_prompt or "",
+                "target_tweet_content": f"@{handle} {clean_bio} {tweet_snippets}".strip(),
+                "custom_model": models[0] if models else None,
+                "temperature": temperature,
+            }
+            b_text = _call_backend_ai_generation("agent/ai/generate", backend_payload, timeout=15)
+            if b_text:
+                clean_text = b_text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
+                with _DM_CACHE_LOCK:
+                    if clean_text and clean_text not in _RECENT_DMS_CACHE:
+                        _RECENT_DMS_CACHE.append(clean_text)
+                        if len(_RECENT_DMS_CACHE) > 50:
+                            _RECENT_DMS_CACHE.pop(0)
+                        _safe_engine_log(f"  └─ 🤖 [控制中心云端破冰生成]: \"{clean_text}\"")
+                        return clean_text
+        except Exception as b_err:
+            _safe_engine_log(f"  └─ ⚠️ [控制中心云端破冰] 异常: {b_err}")
+
+    # 2. 本地自定义 API 通道（仅当用户明确配置自定义独立 Key 时）
     if API_KEY and BASE_URL:
-        endpoint = BASE_URL.rstrip("/")
-        if not endpoint.endswith("/v1") and not endpoint.endswith("/chat/completions"):
-            endpoint = f"{endpoint}/v1/chat/completions"
-        elif endpoint.endswith("/v1"):
-            endpoint = f"{endpoint}/chat/completions"
-
-        for model in models:
-            try:
-                payload = {
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
-                    "max_tokens": 80,
-                    "temperature": temperature,
-                }
-                req = urllib.request.Request(
-                    endpoint,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {API_KEY}",
-                        "User-Agent": "OpenAI-Python/1.12.0 (Codex-CLI-Engine)",
-                        "Accept": "application/json",
-                        "Connection": "keep-alive"
-                    },
-                    method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    if response.status == 200:
-                        res_data = json.loads(response.read().decode("utf-8"))
-                        choices = res_data.get("choices", [])
-                        if choices:
-                            choice = choices[0]
-                            text = choice.get("content", "") if "content" in choice else choice.get("message", {}).get("content", "")
-                            clean_text = text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
-                            with _DM_CACHE_LOCK:
-                                if clean_text and clean_text not in _RECENT_DMS_CACHE:
-                                    _RECENT_DMS_CACHE.append(clean_text)
-                                    if len(_RECENT_DMS_CACHE) > 50:
-                                        _RECENT_DMS_CACHE.pop(0)
-                                    print(f"  └─ 🤖 [AI 私信破冰生成] 模型 [{model}]: \"{clean_text}\"")
-                                    return clean_text
-            except Exception as err:
-                print(f"  └─ ⚠️ [AI 私信] 模型 [{model}] 异常，尝试备选模型: {err}")
+        try:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ]
+            raw_text = _call_openai_compatible_api(
+                base_url=BASE_URL,
+                api_key=API_KEY,
+                models=models,
+                messages=messages,
+                max_tokens=350,
+                temperature=temperature,
+                timeout=5,
+            )
+            if raw_text:
+                clean_text = raw_text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
+                with _DM_CACHE_LOCK:
+                    if clean_text and clean_text not in _RECENT_DMS_CACHE:
+                        _RECENT_DMS_CACHE.append(clean_text)
+                        if len(_RECENT_DMS_CACHE) > 50:
+                            _RECENT_DMS_CACHE.pop(0)
+                        _safe_engine_log(f"  └─ 🤖 [AI 私信破冰生成]: \"{clean_text}\"")
+                        return clean_text
+        except Exception as err:
+            _safe_engine_log(f"  └─ ⚠️ [AI 私信] 自定义通道异常: {err}")
 
     fallback_dms = [
         "はじめまして！ツイートが流れてきて気になってDMさせていただきました✨",
@@ -368,79 +807,113 @@ def generate_ai_inbox_chat_reply(
             "Keep it under 35 Japanese characters, casual tone, output ONLY the message text."
         )
 
-    user_prompt = f"沟通对象: @{handle}\n"
+    user_prompt = (
+        f"Task: Reply naturally and casually to this Twitter direct message in Japanese.\n"
+        f"Conversation partner: @{handle}\n"
+    )
     if history_context:
-        user_prompt += f"近期对话背景:\n{history_context}\n"
-    user_prompt += f"沟通对象刚才发来的最新消息: \"{incoming_text[:200]}\"\n"
-    user_prompt += "请根据人设生成最贴合语境的一句日常回复："
+        user_prompt += f"Recent context:\n{history_context}\n"
+    user_prompt += (
+        f"Latest incoming message: \"{incoming_text[:200]}\"\n"
+        f"Requirements: 15~35 Japanese characters, genuine human netizen tone, no customer service phrasing. "
+        f"Output ONLY the final reply text in Japanese."
+    )
 
+    # 1. 默认优先走控制中心服务端云端隧道（中继代调，密钥100%留存服务端）
+    if not (custom_api_key and custom_base_url):
+        try:
+            chat_lang = _detect_reply_language(incoming_text) if incoming_text else "auto"
+            backend_payload = {
+                "account_id": handle or "default",
+                "scenario": "dm_reply",
+                "target_language": chat_lang,
+                "persona_system_prompt": persona_system_prompt or "",
+                "chat_history": [{"sender": "customer", "text": h} for h in (conversation_history or [])],
+                "customer_latest_message": incoming_text,
+                "custom_model": models[0] if models else None,
+                "temperature": temperature,
+            }
+            b_text = _call_backend_ai_generation("agent/ai/generate", backend_payload, timeout=15)
+            if b_text:
+                clean_text = b_text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
+
+                # 语言学反 AI 过滤器：排查并熔断可能暴露 AI 身份的机械字眼
+                lowered = clean_text.lower()
+                banned_markers = [
+                    "as an ai", "artificial intelligence", "language model",
+                    "aiアシスタント", "言語モデル", "人工知能", "お手伝い", "ご用件",
+                    "作为一个ai", "语言模型", "人工智能", "有什么可以帮您", "很高兴为您服务",
+                    "我是一个人工智能", "我是一个虚拟", "我无法理解您的意图"
+                ]
+                if any(bm in lowered for bm in banned_markers):
+                    _safe_engine_log(f"  └─ 🛡️ [反AI特征拦截] 拦截到疑似机器人套话文本: \"{clean_text}\"，执行真人短语替换")
+                    if any(q in incoming_text.lower() for q in ["ai", "bot", "机器人", "ボット", "人工知能", "真人"]):
+                        clean_text = random.choice([
+                            "えっ草 なんで急にAI疑惑w 生身の人間だよ！",
+                            "botに見える？笑 普通に仕事終わりの社畜だよ〜",
+                            "哈哈怎么可能，我看起来像机器人吗？你才机器人呢笑",
+                        ])
+                    else:
+                        clean_text = random.choice([
+                            "それな！めっちゃ共感する✨",
+                            "あ、確かにそうかも！面白いね😊",
+                            "ほんとそれ！色々教えてくれてありがとう🙌",
+                        ])
+
+                if clean_text:
+                    _safe_engine_log(f"  └─ 🤖 [控制中心云端会话生成]: \"{clean_text}\"")
+                    return clean_text
+        except Exception as b_err:
+            _safe_engine_log(f"  └─ ⚠️ [控制中心云端会话] 异常: {b_err}")
+
+    # 2. 本地自定义 API 通道（仅当用户明确配置自定义独立 Key 时）
     if API_KEY and BASE_URL:
-        endpoint = BASE_URL.rstrip("/")
-        if not endpoint.endswith("/v1") and not endpoint.endswith("/chat/completions"):
-            endpoint = f"{endpoint}/v1/chat/completions"
-        elif endpoint.endswith("/v1"):
-            endpoint = f"{endpoint}/chat/completions"
+        try:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ]
+            raw_text = _call_openai_compatible_api(
+                base_url=BASE_URL,
+                api_key=API_KEY,
+                models=models,
+                messages=messages,
+                max_tokens=350,
+                temperature=temperature,
+                timeout=5,
+            )
+            if raw_text:
+                clean_text = raw_text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
 
-        for model in models:
-            try:
-                payload = {
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
-                    "max_tokens": 80,
-                    "temperature": temperature,
-                }
-                req = urllib.request.Request(
-                    endpoint,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {API_KEY}",
-                        "User-Agent": "OpenAI-Python/1.12.0 (Codex-CLI-Engine)",
-                        "Accept": "application/json",
-                        "Connection": "keep-alive"
-                    },
-                    method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    if response.status == 200:
-                        res_data = json.loads(response.read().decode("utf-8"))
-                        choices = res_data.get("choices", [])
-                        if choices:
-                            choice = choices[0]
-                            text = choice.get("content", "") if "content" in choice else choice.get("message", {}).get("content", "")
-                            clean_text = text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
+                # 语言学反 AI 过滤器：排查并熔断可能暴露 AI 身份的机械字眼
+                lowered = clean_text.lower()
+                banned_markers = [
+                    "as an ai", "artificial intelligence", "language model",
+                    "aiアシスタント", "言語モデル", "人工知能", "お手伝い", "ご用件",
+                    "作为一个ai", "语言模型", "人工智能", "有什么可以帮您", "很高兴为您服务",
+                    "我是一个人工智能", "我是一个虚拟", "我无法理解您的意图"
+                ]
+                if any(bm in lowered for bm in banned_markers):
+                    _safe_engine_log(f"  └─ 🛡️ [反AI特征拦截] 拦截到疑似机器人套话文本: \"{clean_text}\"，执行真人短语替换")
+                    if any(q in incoming_text.lower() for q in ["ai", "bot", "机器人", "ボット", "人工知能", "真人"]):
+                        clean_text = random.choice([
+                            "えっ草 なんで急にAI疑惑w 生身の人间だよ！",
+                            "botに見える？笑 普通に仕事終わりの社畜だよ〜",
+                            "哈哈怎么可能，我看起来像机器人吗？你才机器人呢笑",
+                        ])
+                    else:
+                        clean_text = random.choice([
+                            "それな！めっちゃ共感する✨",
+                            "あ、確かにそうかも！面白いね😊",
+                            "ほんとそれ！色々教えてくれてありがとう🙌",
+                        ])
 
-                            # 语言学反 AI 过滤器：排查并熔断可能暴露 AI 身份的机械字眼
-                            lowered = clean_text.lower()
-                            banned_markers = [
-                                "as an ai", "artificial intelligence", "language model",
-                                "aiアシスタント", "言語モデル", "人工知能", "お手伝い", "ご用件",
-                                "作为一个ai", "语言模型", "人工智能", "有什么可以帮您", "很高兴为您服务",
-                                "我是一个人工智能", "我是一个虚拟", "我无法理解您的意图"
-                            ]
-                            if any(bm in lowered for bm in banned_markers):
-                                print(f"  └─ 🛡️ [反AI特征拦截] 拦截到疑似机器人套话文本: \"{clean_text}\"，执行真人短语替换")
-                                if any(q in incoming_text.lower() for q in ["ai", "bot", "机器人", "ボット", "人工知能", "真人"]):
-                                    clean_text = random.choice([
-                                        "えっ草 なんで急にAI疑惑w 生身の人間だよ！",
-                                        "botに見える？笑 普通に仕事終わりの社畜だよ〜",
-                                        "哈哈怎么可能，我看起来像机器人吗？你才机器人呢笑",
-                                    ])
-                                else:
-                                    clean_text = random.choice([
-                                        "それな！めっちゃ共感する✨",
-                                        "あ、確かにそうかも！面白いね😊",
-                                        "ほんとそれ！色々教えてくれてありがとう🙌",
-                                    ])
-
-                            if clean_text:
-                                print(f"  └─ 🤖 [AI 私信会话生成] 模型 [{model}]: \"{clean_text}\"")
-                                return clean_text
-            except Exception as err:
-                print(f"  └─ ⚠️ [AI 私信会话] 模型 [{model}] 异常，尝试备选模型: {err}")
+                if clean_text:
+                    _safe_engine_log(f"  └─ 🤖 [AI 私信会话生成]: \"{clean_text}\"")
+                    return clean_text
+        except Exception as err:
+            m_name = models[0] if models else "默认模型"
+            _safe_engine_log(f"  └─ ⚠️ [AI 私信会话] 直连通道异常 ({err})")
 
     # 兜底暖心互动短句（带反 AI 质问防御）
     inc_low = incoming_text.lower()
@@ -503,51 +976,55 @@ def generate_ai_followback_greeting(
             "Under 40 Japanese characters. Output ONLY the message text."
         )
 
-    user_prompt = f"博主 @{handle} 刚刚回关了你，请生成一句感谢回关并开启交流的日常打招呼私信："
+    user_prompt = (
+        f"Task: Generate a warm, casual Twitter greeting DM thanking blogger @{handle} for following back.\n"
+        f"Requirements: Under 40 Japanese characters. Friendly, polite, natural. Output ONLY the message text in Japanese."
+    )
 
+    # 1. 默认优先走控制中心服务端云端隧道（中继代调，密钥100%留存服务端）
+    if not (custom_api_key and custom_base_url):
+        try:
+            fb_lang = _detect_reply_language(persona_system_prompt) if persona_system_prompt else "auto"
+            backend_payload = {
+                "account_id": handle or "default",
+                "scenario": "dm_followback",
+                "target_language": fb_lang,
+                "persona_system_prompt": persona_system_prompt or "",
+                "target_tweet_content": f"@{handle} 回关打招呼感谢",
+                "custom_model": models[0] if models else None,
+                "temperature": temperature,
+            }
+            b_text = _call_backend_ai_generation("agent/ai/generate", backend_payload, timeout=12)
+            if b_text:
+                clean_text = b_text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
+                _safe_engine_log(f"  └─ 🤖 [控制中心云端回关招呼生成]: \"{clean_text}\"")
+                return clean_text
+        except Exception as b_err:
+            _safe_engine_log(f"  └─ ⚠️ [控制中心云端回关招呼] 异常: {b_err}")
+
+    # 2. 本地自定义 API 通道（仅当用户明确配置自定义独立 Key 时）
     if API_KEY and BASE_URL:
-        endpoint = BASE_URL.rstrip("/")
-        if not endpoint.endswith("/v1") and not endpoint.endswith("/chat/completions"):
-            endpoint = f"{endpoint}/v1/chat/completions"
-        elif endpoint.endswith("/v1"):
-            endpoint = f"{endpoint}/chat/completions"
-
-        for model in models:
-            try:
-                payload = {
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
-                    "max_tokens": 80,
-                    "temperature": temperature,
-                }
-                req = urllib.request.Request(
-                    endpoint,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {API_KEY}",
-                        "User-Agent": "OpenAI-Python/1.12.0 (Codex-CLI-Engine)",
-                        "Accept": "application/json",
-                        "Connection": "keep-alive"
-                    },
-                    method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    if response.status == 200:
-                        res_data = json.loads(response.read().decode("utf-8"))
-                        choices = res_data.get("choices", [])
-                        if choices:
-                            choice = choices[0]
-                            text = choice.get("content", "") if "content" in choice else choice.get("message", {}).get("content", "")
-                            clean_text = text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
-                            if clean_text:
-                                print(f"  └─ 🤖 [AI 回关招呼生成] 模型 [{model}]: \"{clean_text}\"")
-                                return clean_text
-            except Exception as err:
-                print(f"  └─ ⚠️ [AI 回关打招呼] 模型 [{model}] 异常，尝试备选模型: {err}")
+        try:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ]
+            raw_text = _call_openai_compatible_api(
+                base_url=BASE_URL,
+                api_key=API_KEY,
+                models=models,
+                messages=messages,
+                max_tokens=350,
+                temperature=temperature,
+                timeout=5,
+            )
+            if raw_text:
+                clean_text = raw_text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
+                if clean_text:
+                    _safe_engine_log(f"  └─ 🤖 [AI 回关招呼生成]: \"{clean_text}\"")
+                    return clean_text
+        except Exception as err:
+            _safe_engine_log(f"  └─ ⚠️ [AI 回关打招呼] 直连异常: {err}")
 
     fallback_greetings = [
         "フォローバックありがとうございます！これからよろしくお願いします✨",
@@ -653,11 +1130,11 @@ class AutomationConfig:
     allow_reply: bool = False
     allow_bookmark: bool = False
     allow_retweet: bool = False
-    allow_dm: bool = True                           # 是否允许向博主发送 AI 破冰私信
+    allow_dm: bool = False                           # 是否允许向博主发送 AI 破冰私信（默认关闭，自定义开启）
     daily_dms_limit: int = 10                       # 每日私信安全限额（建议 10~15 条）
     dm_cooldown_min_seconds: int = 90               # 私信发送后最小冷却秒数
     dm_cooldown_max_seconds: int = 150              # 私信发送后最大冷却秒数
-    auto_reply_inbox_enabled: bool = True           # 是否开启私信收件箱 (/messages) AI 自动回聊
+    auto_reply_inbox_enabled: bool = False          # 是否开启私信收件箱 (/messages) AI 自动回聊（默认关闭，自定义开启）
     auto_dm_followback_enabled: bool = True         # 是否开启通知中心 (/notifications) 回关博主自动打招呼
     custom_followback_greeting: str = ""            # 回关打招呼自定义话术模版（留空则由 AI 结合人设自动生成）
     # --- 动态全字段黑名单词库 (一票否决) ---
@@ -687,6 +1164,9 @@ class AutomationConfig:
     block_video_streams: bool = True               # 极速省流防卡：是否底层阻断推特大体积视频流切片预加载（默认开启，释放60%内存与显存占用，防多开卡屏）
     dry_run: bool = False                           # 预演模式（只浏览不执行真实互动）
     follow_burst_cooling_enabled: bool = True       # 高频爆发降频冷却（连续关注达到阈值时自动拟人微歇）
+    warmup_ramp_enabled: bool = False               # 新号/低龄号分天渐变阶梯增量保护
+    casual_tweet_enabled: bool = False              # 是否在批次间隙偶发原创日常推文（提升真人权重）
+    casual_tweet_topic: str = ""                    # 原创日常推文话题锚点（选填）
     # --- 💡 2026 前沿特性：真人级 AI 视觉审视引擎 ---
     vision_filter_enabled: bool = False             # 是否启用真人级 AI 视觉审视引擎（纯内置零配置，默认保持开关可选）
     # --- 🎭 本地专属 AI 账号人设与模型绑定配置 ---
@@ -863,7 +1343,7 @@ class AutomationConfig:
             cloud_dedup_server_url=server_url,
             cloud_dedup_studio_token=studio_token,
             cloud_dedup_device_name=device_name,
-            cold_start_warmup_enabled=boolean("cold_start_warmup_enabled", True),
+            cold_start_warmup_enabled=False if outreach_mode == "chat_only" else boolean("cold_start_warmup_enabled", True),
             cold_start_warmup_min_seconds=integer("cold_start_warmup_min_seconds", 45, 10, 300),
             cold_start_warmup_max_seconds=integer("cold_start_warmup_max_seconds", 60, 10, 300),
             cold_start_warmup_duration_seconds=integer("cold_start_warmup_duration_seconds", 60, 10, 300),
@@ -875,22 +1355,22 @@ class AutomationConfig:
             max_followers_per_target=integer("max_followers_per_target", 50, 1, 10_000),
             action_min_delay=min_d,
             action_max_delay=max_d,
-            allow_follow=boolean("allow_follow", True),
-            allow_like=boolean("allow_like", True),
-            allow_reply=boolean("allow_reply", False),
-            allow_bookmark=boolean("allow_bookmark", False),
-            allow_retweet=boolean("allow_retweet", False),
-            allow_dm=boolean("allow_dm", True),
-            daily_dms_limit=integer("daily_dms_limit", values.get("daily_dm_limit", 10), 0, 100_000),
+            allow_follow=False if outreach_mode == "chat_only" else boolean("allow_follow", True),
+            allow_like=False if outreach_mode == "chat_only" else boolean("allow_like", True),
+            allow_reply=False if outreach_mode == "chat_only" else boolean("allow_reply", False),
+            allow_bookmark=False if outreach_mode == "chat_only" else boolean("allow_bookmark", False),
+            allow_retweet=False if outreach_mode == "chat_only" else boolean("allow_retweet", False),
+            allow_dm=True if outreach_mode == "chat_only" else boolean("allow_dm", False),
+            daily_dms_limit=integer("daily_dms_limit", values.get("daily_dm_limit", 50 if outreach_mode == "chat_only" else 10), 0, 100_000),
             dm_cooldown_min_seconds=integer("dm_cooldown_min_seconds", 90, 10, 3600),
             dm_cooldown_max_seconds=integer("dm_cooldown_max_seconds", 150, 10, 3600),
-            auto_reply_inbox_enabled=boolean("auto_reply_inbox_enabled", True),
+            auto_reply_inbox_enabled=boolean("auto_reply_inbox_enabled", True if outreach_mode == "chat_only" else False),
             auto_dm_followback_enabled=boolean("auto_dm_followback_enabled", True),
             custom_followback_greeting=str(values.get("custom_followback_greeting") or "").strip(),
             blacklist_filter_enabled=boolean("blacklist_filter_enabled", True),
             blacklist_words=blacklist_words,
             check_options=check_opts,
-            smart_unfollow_enabled=boolean("smart_unfollow_enabled", False),
+            smart_unfollow_enabled=False if outreach_mode == "chat_only" else boolean("smart_unfollow_enabled", False),
             unfollow_threshold_days=integer("unfollow_threshold_days", 5, 1, 90),
             smart_schedule_enabled=smart_schedule_enabled,
             periodic_search_refresh_enabled=boolean("periodic_search_refresh_enabled", True),
@@ -908,6 +1388,9 @@ class AutomationConfig:
             block_video_streams=boolean("block_video_streams", True),
             dry_run=boolean("dry_run", False),
             follow_burst_cooling_enabled=boolean("follow_burst_cooling_enabled", True),
+            warmup_ramp_enabled=boolean("warmup_ramp_enabled", False),
+            casual_tweet_enabled=boolean("casual_tweet_enabled", False),
+            casual_tweet_topic=str(values.get("casual_tweet_topic") or "").strip()[:200],
             vision_filter_enabled=boolean("vision_filter_enabled", values.get("vision_enabled", False)),
             ai_persona=dict(values.get("ai_persona") or {}) if isinstance(values.get("ai_persona"), dict) else {},
             dm_password=str(values.get("dm_password") or values.get("direct_message_password") or (values.get("ai_persona") or {}).get("dm_password") or "").strip(),
@@ -1489,7 +1972,7 @@ async def human_move_to_fast(page: Any, element: Any, personality: ProfilePerson
         return False
 
 
-async def safe_human_click(page: Any, element: Any, personality: ProfilePersonality) -> bool:
+async def safe_human_click(page: Any, element: Any, personality: ProfilePersonality, *, allow_dom_fallback: bool = True) -> bool:
     if not element:
         return False
 
@@ -1560,6 +2043,9 @@ async def safe_human_click(page: Any, element: Any, personality: ProfilePersonal
                 await page.mouse.up()
             except Exception:
                 pass
+
+    if not allow_dom_fallback:
+        return False
 
     # 🛡️ 稳健兜底保障：若拟人贝塞尔微操由于 DPI 缩放或页面微偏移未能触发点击，
     # 依次启用 Playwright 穿透强制点击与底层 DOM 事件派发，确保高价值目标 100% 达成
@@ -1661,7 +2147,10 @@ def split_message_chunks(text: str) -> list[str]:
 async def human_type_text(page: Any, element: Any, text: str, enable_typo: bool = True) -> None:
     """模拟真人按键打字，带有对数正态击键延迟、拟人打错字退格纠错与自然停顿"""
     try:
-        await element.click()
+        if hasattr(page, "mouse") and hasattr(element, "bounding_box"):
+            await safe_human_click(page, element, None, allow_dom_fallback=True)
+        else:
+            await element.click()
         await asyncio.sleep(random.uniform(0.6, 1.2))
 
         # 拟人打错字退格纠错：在文本长度充裕时，极低概率触发 1~2 次错字退格纠正
@@ -1698,8 +2187,11 @@ async def human_type_text(page: Any, element: Any, text: str, enable_typo: bool 
                 # 4. 纠错后的微停顿
                 await asyncio.sleep(random.uniform(0.12, 0.25))
 
-            # 敲入正确字符
-            await page.keyboard.type(char)
+            # 敲入正确字符（优先使用 insert_text 支持非 ASCII/日文/Emoji，回退使用 type）
+            try:
+                await page.keyboard.insert_text(char)
+            except Exception:
+                await page.keyboard.type(char)
             dwell = max(0.04, min(0.35, random.lognormvariate(-2.3, 0.35)))
             await asyncio.sleep(dwell)
             if char in ".,!?;:，。！？；：\n":
@@ -1807,9 +2299,51 @@ class XAutomationEngine:
         *,
         now: datetime | None = None,
         tz_offset_hours: int = 8,
+        tz_name: str = "",
     ) -> tuple[bool, str, int]:
-        """智能时段窗口评估（统一采用 UTC+8 或指定时区，完整判定上午、下午及晚间时段）"""
-        tz = timezone(timedelta(hours=tz_offset_hours))
+        """智能时段窗口评估（优先按账号目标时区 tz_name 计算，异常或未指定时回退内置时区表或 UTC+8）"""
+        tz: Any = timezone(timedelta(hours=tz_offset_hours))
+        tz_clean = str(tz_name or "").strip()
+        if tz_clean:
+            loaded_zone = False
+            try:
+                from zoneinfo import ZoneInfo
+                tz = ZoneInfo(tz_clean)
+                loaded_zone = True
+            except Exception:
+                pass
+            if not loaded_zone:
+                fallback_offsets = {
+                    "Asia/Tokyo": 9.0,
+                    "Asia/Seoul": 9.0,
+                    "Asia/Shanghai": 8.0,
+                    "Asia/Hong_Kong": 8.0,
+                    "Asia/Taipei": 8.0,
+                    "Asia/Singapore": 8.0,
+                    "Asia/Kuala_Lumpur": 8.0,
+                    "Asia/Manila": 8.0,
+                    "Asia/Bangkok": 7.0,
+                    "Asia/Ho_Chi_Minh": 7.0,
+                    "Asia/Kolkata": 5.5,
+                    "Australia/Sydney": 10.0,
+                    "Europe/Moscow": 3.0,
+                    "Europe/Berlin": 1.0,
+                    "Europe/Paris": 1.0,
+                    "Europe/Amsterdam": 1.0,
+                    "Europe/Rome": 1.0,
+                    "Europe/Madrid": 1.0,
+                    "Europe/London": 0.0,
+                    "America/Sao_Paulo": -3.0,
+                    "America/New_York": -5.0,
+                    "America/Toronto": -5.0,
+                    "America/Chicago": -6.0,
+                    "America/Denver": -7.0,
+                    "America/Phoenix": -7.0,
+                    "America/Los_Angeles": -8.0,
+                    "America/Vancouver": -8.0,
+                }
+                if tz_clean in fallback_offsets:
+                    tz = timezone(timedelta(hours=fallback_offsets[tz_clean]))
         now_dt = now.astimezone(tz) if now is not None else datetime.now(tz)
         hour = now_dt.hour
 
@@ -1855,12 +2389,14 @@ class XAutomationEngine:
         self.safety_guard: Any | None = kwargs.get("safety_guard")
         self.history_pool: PersistentHistoryPool = kwargs.get("history_pool") or PersistentHistoryPool.get_instance()
         self._session_processed_handles: set[str] = set()
+        self._session_processed_order: deque[str] = deque()
         self.risk_artifact_dir: str = str(kwargs.get("risk_artifact_dir") or "")
         self._risk_reason: str = ""
         self._active_config: AutomationConfig | None = None
         self._comments_total = 0
         self.my_username: str = str(kwargs.get("my_username") or "").strip().lstrip("@")
         self._cleaned_unreciprocated_today: bool = False
+        self._confirmed_followers_set: set[str] = set()
 
         # ⚡ 底层数据流极速透视预筛状态池（实验性功能）
         self._scout_candidates: dict[str, dict[str, Any]] = {}
@@ -1897,6 +2433,14 @@ class XAutomationEngine:
         # 🚨 风控熔断感知标志
         self._follow_limit_reached: bool = False
         self._consecutive_write_403_count: int = 0
+        self._consecutive_silent_rejections: int = 0
+        self._consecutive_empty_batches: int = 0
+        self._keyword_stats: dict[str, dict[str, int]] = {}
+        self._last_casual_tweet_date: str = ""
+        self._soft_rate_limit_sleep: float = 0.0
+        self._same_day_risk_date: str = ""
+        self._same_day_risk_hits: int = 0
+        self._last_active_keyword: str = ""
 
         # 👁️ 真人级 AI 视觉多模态审视引擎实例
         self.vision_inspector: Any = None
@@ -1954,6 +2498,16 @@ class XAutomationEngine:
             return bool(ok)
         except Exception:
             return False
+
+    def _check_followback_status(self, th: str) -> bool | None:
+        """用于 48 小时强化学习结算的统一回关关系查询（未知状态返回 None，保留 pending）"""
+        clean_th = th.lstrip("@").strip().lower()
+        if clean_th in getattr(self, "_confirmed_followers_set", set()):
+            return True
+        u_info = getattr(self, "user_cache", {}).get(clean_th)
+        if isinstance(u_info, dict) and "followed_by" in u_info:
+            return bool(u_info["followed_by"])
+        return None
 
     def _report_progress(self, **values: Any) -> None:
         callback = getattr(self, "progress_callback", None)
@@ -2063,23 +2617,44 @@ class XAutomationEngine:
             self.logger.info("Automation risk screenshot deferred: %s", exc)
             return ""
 
+    def _next_risk_pause_seconds(self, base_seconds: int = 900) -> int:
+        """同日内阶梯延长风控冷却时长，防止短冷却后高速二次撞限触发核验锁"""
+        today_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        if getattr(self, "_same_day_risk_date", "") != today_str:
+            self._same_day_risk_date = today_str
+            self._same_day_risk_hits = 0
+        self._same_day_risk_hits = getattr(self, "_same_day_risk_hits", 0) + 1
+        hits = self._same_day_risk_hits
+        if hits >= 3:
+            return max(base_seconds, 7200)
+        if hits == 2:
+            return max(base_seconds, 3600)
+        return max(900, base_seconds)
+
     async def _allow_action(self, action: str, target_key: str = "") -> bool:
         await self._check_run_control()
+        if getattr(self, "_soft_rate_limit_sleep", 0) > 0:
+            sleep_dur = self._soft_rate_limit_sleep
+            self._soft_rate_limit_sleep = 0.0
+            self._print(f"⏳ [主动降速] 核心接口配额告急，主动冷却休眠 {sleep_dur:.0f} 秒以规避风控...")
+            await asyncio.sleep(sleep_dur)
         if self._risk_reason:
             risk = self._risk_reason
             self._risk_reason = ""
-            self._print(f"🚨 [即时断电熔断] 检测到底层接口已风控拦截 ({risk})，拒绝执行 {action} 动作！")
-            raise RateLimitPause(900, reason=risk)
+            pause_sec = self._next_risk_pause_seconds(900)
+            self._print(f"🚨 [即时断电熔断] 检测到底层接口已风控拦截 ({risk})，拒绝执行 {action} 并阶梯冷却 {pause_sec} 秒！")
+            raise RateLimitPause(pause_sec, reason=risk)
         config = self._active_config
         if config is not None:
             if getattr(config, "dry_run", False):
                 self._print(f"🔎 预演模式：跳过 {action} 动作")
                 return False
-            if not bool(getattr(config, f"allow_{action}", True)):
+            if getattr(config, "outreach_mode", "") == "chat_only":
+                if action in ("follow", "like", "retweet", "reply", "bookmark"):
+                    self._print(f"🛡️ 纯私信值守模式：已跳过 {action} 互动动作")
+                    return False
+            elif not bool(getattr(config, f"allow_{action}", True)):
                 self._print(f"🛡️ 控制中心策略：已禁止 {action} 动作")
-                return False
-            if getattr(config, "outreach_mode", "") == "chat_only" and action in ("follow", "like", "retweet", "reply", "bookmark"):
-                self._print(f"🛡️ 纯私信值守模式：已跳过 {action} 互动动作")
                 return False
         guard = getattr(self, "safety_guard", None)
         if guard is None:
@@ -2193,33 +2768,104 @@ class XAutomationEngine:
             self._print(f"  └─ ✍️ [拟人打字] 正在键入私信内容...")
 
         for c_idx, chunk_text in enumerate(chunks, 1):
-            current_composer = None
+            target_box = None
             try:
-                current_composer = await page.query_selector(composer_sel)
+                target_box = await page.query_selector(composer_sel)
             except Exception:
                 pass
-            if not current_composer:
-                current_composer = composer
+            if not target_box:
+                target_box = composer
 
-            if current_composer:
-                if not await safe_human_click(page, current_composer, self.personality):
+            # 提取真实可输入节点（优先 textarea，其次 contenteditable）
+            inner_ta = None
+            inner_edit = None
+            if target_box and hasattr(target_box, "query_selector"):
+                try:
+                    inner_ta = await target_box.query_selector('textarea[data-testid="dm-composer-textarea"], textarea')
+                    if not inner_ta:
+                        inner_edit = await target_box.query_selector('[contenteditable="true"]')
+                except Exception:
+                    pass
+            active_target = inner_ta or inner_edit or target_box or composer
+
+            is_textarea = False
+            try:
+                tag_name = await active_target.evaluate("node => node.tagName")
+                is_textarea = (tag_name == "TEXTAREA")
+            except Exception:
+                pass
+
+            # 1. 物理点击与原生焦点吸附
+            if active_target:
+                try:
+                    await active_target.evaluate("""node => {
+                        node.focus();
+                        if (node.tagName !== "TEXTAREA") {
+                            const r = document.createRange();
+                            r.selectNodeContents(node);
+                            r.collapse(false);
+                            const s = window.getSelection();
+                            s.removeAllRanges();
+                            s.addRange(r);
+                        }
+                    }""")
+                except Exception:
+                    pass
+                if not await safe_human_click(page, active_target, self.personality):
                     try:
-                        await current_composer.click()
+                        await active_target.click()
                     except Exception:
                         pass
             await asyncio.sleep(random.uniform(0.4, 0.8))
 
-            # 逐字物理击键（启用拟人打错字与 Backspace 退格纠错）
-            await human_type_text(page, current_composer or composer, chunk_text, enable_typo=True)
-            await asyncio.sleep(random.uniform(0.8, 1.4))
+            # 2. 拟人打字输入
+            await human_type_text(page, active_target, chunk_text, enable_typo=True)
+            await asyncio.sleep(random.uniform(0.5, 0.9))
 
-            send_btn = await page.query_selector(
-                'button[data-testid="dmComposerSendButton"], '
-                'div[data-testid="dmComposerSendButton"], '
-                'button[aria-label*="Send"], '
-                'button[aria-label*="送信"], '
-                'button[aria-label*="发送"]'
-            )
+            # 3. 校验并强力兜底填入：确保内容已完全进入输入节点
+            current_val = ""
+            try:
+                current_val = await active_target.evaluate("node => (node.value !== undefined ? node.value : (node.innerText || node.textContent || ''))")
+            except Exception:
+                pass
+
+            if not current_val.strip():
+                try:
+                    if is_textarea:
+                        await active_target.fill(chunk_text)
+                        await active_target.evaluate("""(node, val) => {
+                            node.value = val;
+                            node.dispatchEvent(new Event('input', { bubbles: true }));
+                            node.dispatchEvent(new Event('change', { bubbles: true }));
+                        }""", chunk_text)
+                    else:
+                        await active_target.evaluate("(node, txt) => { node.focus(); document.execCommand('insertText', false, txt); }", chunk_text)
+                    await asyncio.sleep(0.5)
+                except Exception:
+                    pass
+
+            # 4. 等待发送按钮就绪（输入文本后 Twitter 会将麦克风替换为纸飞机发送按钮）
+            send_btn = None
+            for _ in range(8):
+                send_btn = await page.query_selector(
+                    'button[data-testid="dm-composer-send-button"], '
+                    '[data-testid="dm-composer-send-button"], '
+                    'button[data-testid="dmComposerSendButton"], '
+                    '[data-testid="dmComposerSendButton"], '
+                    'form[data-testid="dm-composer-form"] button[type="submit"], '
+                    'button[aria-label*="Send" i], '
+                    'button[aria-label*="送信" i], '
+                    'button[aria-label*="发送" i]'
+                )
+                if send_btn and hasattr(send_btn, "is_visible") and await send_btn.is_visible():
+                    btn_dis = (
+                        await send_btn.get_attribute("disabled") is not None
+                        or await send_btn.get_attribute("aria-disabled") == "true"
+                    )
+                    if not btn_dis:
+                        break
+                await asyncio.sleep(0.3)
+
             sent = False
             if send_btn and hasattr(send_btn, "is_visible") and await send_btn.is_visible():
                 btn_dis = (
@@ -2227,15 +2873,41 @@ class XAutomationEngine:
                     or await send_btn.get_attribute("aria-disabled") == "true"
                 )
                 if not btn_dis:
-                    if await safe_human_click(page, send_btn, self.personality):
-                        sent = True
-                    elif hasattr(send_btn, "click"):
-                        await send_btn.click()
+                    if await safe_human_click(page, send_btn, self.personality, allow_dom_fallback=False):
                         sent = True
 
             if not sent:
                 await page.keyboard.press("Enter")
-                sent = True
+                await asyncio.sleep(0.6)
+
+            # 5. 校验发送结果：检查输入框是否已清空
+            await asyncio.sleep(1.0)
+            remaining_text = ""
+            try:
+                remaining_text = await active_target.evaluate("node => (node.value !== undefined ? node.value : (node.innerText || node.textContent || ''))")
+            except Exception:
+                pass
+
+            # 若输入框内文本仍有残留，尝试二次点击发送按钮或回车
+            if remaining_text.strip():
+                send_btn_retry = await page.query_selector(
+                    'button[data-testid="dm-composer-send-button"], '
+                    'button[data-testid="dmComposerSendButton"]'
+                )
+                if send_btn_retry and hasattr(send_btn_retry, "is_visible") and await send_btn_retry.is_visible():
+                    if not await safe_human_click(page, send_btn_retry, self.personality, allow_dom_fallback=False):
+                        await page.keyboard.press("Enter")
+                else:
+                    await page.keyboard.press("Enter")
+                await asyncio.sleep(1.2)
+                try:
+                    remaining_text = await active_target.evaluate("node => (node.value !== undefined ? node.value : (node.innerText || node.textContent || ''))")
+                except Exception:
+                    pass
+
+            if remaining_text.strip():
+                self._print(f"     ⚠️ [{c_idx}/{len(chunks)}] 输入框内容未顺利送出，稳妥退出")
+                return False
 
             self._print(f"     ├─ ✉️ [{c_idx}/{len(chunks)}] 短句已送出: \"{chunk_text}\"")
 
@@ -2243,6 +2915,211 @@ class XAutomationEngine:
                 await asyncio.sleep(random.uniform(1.8, 3.2))
 
         return True
+
+    async def _locate_dm_composer(
+        self,
+        page: Any,
+        handle: str = "",
+        timeout: float = 22.0,
+    ) -> Any:
+        """弹性动态自适应私信输入框与弹窗嗅探器：
+        兼容收件人校验慢、Next 推进操作、加密/权限提示、抽屉收起与富文本渲染延迟。
+        若遇到权限阻断或超时返回 None，就绪则返回输入框句柄。
+        """
+        start_time = asyncio.get_event_loop().time()
+        last_log_time = 0.0
+        composer_sel = (
+            'textarea[data-testid="dm-composer-textarea"], '
+            'textarea[data-testid*="composer"], '
+            'textarea[placeholder*="私信"], '
+            'textarea[placeholder*="Message" i], '
+            'textarea[placeholder*="メッセージ"], '
+            'div[data-testid="dm-composer-input-container"] textarea, '
+            'form[data-testid="dm-composer-form"] textarea, '
+            'textarea, '
+            'div[data-testid="dmComposerTextInput"], '
+            '[data-testid="dmComposerTextInput"], '
+            'div[role="dialog"] div[data-testid="dmComposerTextInput"], '
+            'aside[data-testid="DMDrawer"] div[data-testid="dmComposerTextInput"], '
+            'div[data-testid="primaryColumn"] div[data-testid="dmComposerTextInput"], '
+            'div[data-testid="dmComposerTextInput"] [contenteditable="true"], '
+            '[data-testid="dmComposerTextInput"] [contenteditable="true"], '
+            'div[role="dialog"] [contenteditable="true"], '
+            'aside[data-testid="DMDrawer"] [contenteditable="true"], '
+            'div[data-testid="primaryColumn"] [contenteditable="true"], '
+            'div[role="textbox"][contenteditable="true"], '
+            '[role="textbox"][contenteditable="true"], '
+            'div[contenteditable="true"], '
+            'aside[data-testid="DMDrawer"] div[role="textbox"], '
+            'div[role="dialog"] div[role="textbox"], '
+            'div[aria-label*="Message" i][role="textbox"], '
+            'div[aria-label*="私信" i][role="textbox"], '
+            'div[aria-label*="メッセージ" i][role="textbox"], '
+            'div[aria-label*="私信" i], '
+            'div[aria-label*="メッセージ" i]'
+        )
+
+        while (asyncio.get_event_loop().time() - start_time) < timeout:
+            # 1. 嗅探硬阻断弹窗（用户关闭私信或仅接收特定订阅者）
+            try:
+                dialog_el = await page.query_selector('div[role="dialog"]')
+                if dialog_el:
+                    dialog_text = (await dialog_el.inner_text() or "").lower()
+                    if any(k in dialog_text for k in [
+                        "can't be messaged", "cannot be messaged", "cannot message this account",
+                        "can't message this account", "无法向此用户发送私信", "仅限认证",
+                        "only verified subscribers", "このユーザーにダイレクトメッセージを送信することはできません",
+                        "you can't message this person", "このアカウントにメッセージを送ることはできません"
+                    ]):
+                        self._print(f"  └─ ℹ️ [私信嗅探] 提示博主 @{handle} 私信受限（仅接收关注者/认证会员），稳妥退出")
+                        try:
+                            await page.keyboard.press("Escape")
+                        except Exception:
+                            pass
+                        return None
+            except Exception:
+                pass
+
+            # 2. 自动解锁私信密码/PIN 弹窗（若有）
+            try:
+                await self._handle_dm_password_prompt_if_present(page)
+            except Exception:
+                pass
+
+            # 3. 规避次级弱阻断/提示弹窗（如“Not now” / “Got it” / “以后再说” / “了解”）
+            try:
+                dismiss_candidates = await page.query_selector_all(
+                    'div[role="dialog"] button, div[role="dialog"] [role="button"], '
+                    'aside[data-testid="DMDrawer"] button, aside[data-testid="DMDrawer"] [role="button"]'
+                )
+                for btn_c in dismiss_candidates[:6]:
+                    txt = (await btn_c.inner_text() or "").strip().lower()
+                    aria = (await btn_c.get_attribute("aria-label") or "").strip().lower()
+                    combined = f"{txt} {aria}"
+                    if any(w in combined for w in ["not now", "以后再说", "今すぐには行わない", "got it", "了解", "我知道了"]):
+                        if hasattr(btn_c, "is_visible") and await btn_c.is_visible():
+                            if not await safe_human_click(page, btn_c, self.personality):
+                                await btn_c.click()
+                            await asyncio.sleep(0.5)
+                            break
+            except Exception:
+                pass
+
+            # 4. 优先检查输入框是否已直接呈现
+            try:
+                composer = await page.query_selector(composer_sel)
+                if composer and hasattr(composer, "is_visible") and await composer.is_visible():
+                    inner_ta = await composer.query_selector('textarea') if hasattr(composer, "query_selector") else None
+                    inner_editable = await composer.query_selector('[contenteditable="true"]') if (not inner_ta and hasattr(composer, "query_selector")) else None
+                    target = inner_ta or inner_editable or composer
+                    return target
+            except Exception:
+                pass
+
+            # 5. 若输入框尚未就绪，嗅探 Next 推进操作（包含 button 及 div[role="button"]）
+            try:
+                next_btn = await page.query_selector(
+                    'button[data-testid="nextButton"], '
+                    'div[data-testid="nextButton"], '
+                    '[data-testid="nextButton"], '
+                    'div[role="dialog"] button[data-testid="nextButton"], '
+                    'div[role="dialog"] [role="button"][data-testid="nextButton"], '
+                    'aside[data-testid="DMDrawer"] button[data-testid="nextButton"], '
+                    'aside[data-testid="DMDrawer"] [role="button"][data-testid="nextButton"]'
+                )
+                if not next_btn:
+                    cand_btns = await page.query_selector_all(
+                        'div[role="dialog"] button, div[role="dialog"] [role="button"], '
+                        'aside[data-testid="DMDrawer"] button, aside[data-testid="DMDrawer"] [role="button"]'
+                    )
+                    for b_el in cand_btns:
+                        b_txt = (await b_el.inner_text() or "").strip().lower()
+                        b_aria = (await b_el.get_attribute("aria-label") or "").strip().lower()
+                        if any(w in b_txt or w in b_aria for w in ["next", "下一步", "次へ"]):
+                            if hasattr(b_el, "is_visible") and await b_el.is_visible():
+                                next_btn = b_el
+                                break
+
+                if next_btn and hasattr(next_btn, "is_visible") and await next_btn.is_visible():
+                    btn_dis = (
+                        await next_btn.get_attribute("disabled") is not None
+                        or await next_btn.get_attribute("aria-disabled") == "true"
+                    )
+                    if not btn_dis:
+                        self._print("  └─ 🔘 [私信对话确认] 检测到收件人确认推进操作，正在推进至输入视窗...")
+                        if not await safe_human_click(page, next_btn, self.personality, allow_dom_fallback=False):
+                            self._print("  └─ ⚠️ [私信推进] 物理点击下一步按钮未成功，跳过当前会话")
+                            return None
+                        await asyncio.sleep(random.uniform(1.2, 1.8))
+            except Exception:
+                pass
+
+            # 6. 嗅探私信抽屉是否折叠，若折叠则唤醒展开
+            try:
+                drawer_header = await page.query_selector('aside[data-testid="DMDrawer"] [data-testid="DMDrawerHeader"]')
+                if drawer_header:
+                    drawer_el = await page.query_selector('aside[data-testid="DMDrawer"]')
+                    if drawer_el:
+                        box = await drawer_el.bounding_box()
+                        if box and box.get("height", 0) < 90:
+                            await safe_human_click(page, drawer_header, self.personality)
+                            await asyncio.sleep(0.6)
+            except Exception:
+                pass
+
+            # 7. 辅助唤醒：若页面存在输入占位符文本节点，轻点以唤醒编辑器
+            try:
+                placeholder_span = await page.query_selector(
+                    'div[role="dialog"] span:has-text("Start a new message"), '
+                    'div[role="dialog"] span:has-text("メッセージを入力"), '
+                    'div[role="dialog"] span:has-text("发送私信"), '
+                    'div[role="dialog"] span:has-text("私信"), '
+                    'aside[data-testid="DMDrawer"] span:has-text("Start a new message"), '
+                    'aside[data-testid="DMDrawer"] span:has-text("メッセージを入力"), '
+                    'aside[data-testid="DMDrawer"] span:has-text("发送私信"), '
+                    'aside[data-testid="DMDrawer"] span:has-text("私信"), '
+                    'span:has-text("Start a new message"), '
+                    'span:has-text("新しいメッセージを入力"), '
+                    'span:has-text("メッセージを入力"), '
+                    'span:has-text("发送私信"), '
+                    'span:has-text("私信")'
+                )
+                if placeholder_span and hasattr(placeholder_span, "is_visible") and await placeholder_span.is_visible():
+                    await placeholder_span.click()
+                    await asyncio.sleep(0.4)
+            except Exception:
+                pass
+
+            elapsed = asyncio.get_event_loop().time() - start_time
+            if elapsed - last_log_time >= 3.0:
+                last_log_time = elapsed
+                self._print(f"  └─ ⏳ [私信加载中] 正在等待私信对话视窗与输入框就绪 (已等待 {int(elapsed)} 秒)...")
+
+            await asyncio.sleep(random.uniform(0.6, 0.8))
+
+        # 超时最终尝试兜底：检索任意可视 contenteditable
+        try:
+            fallback = await page.query_selector(
+                'div[data-testid="dmComposerTextInput"] [contenteditable="true"], '
+                'div[data-testid="dmComposerTextInput"], '
+                '[data-testid="dmComposerTextInput"], '
+                'div[role="dialog"] [contenteditable="true"], '
+                'aside[data-testid="DMDrawer"] [contenteditable="true"], '
+                'div[data-testid="primaryColumn"] [contenteditable="true"], '
+                'div[role="textbox"][contenteditable="true"], '
+                'div[contenteditable="true"]'
+            )
+            if fallback and hasattr(fallback, "is_visible") and await fallback.is_visible():
+                return fallback
+        except Exception:
+            pass
+
+        self._print(f"  └─ ℹ️ 未能定位到私信输入框（可能私信受阻或加载超时），稳妥退出")
+        try:
+            await page.keyboard.press("Escape")
+        except Exception:
+            pass
+        return None
 
     async def _send_ai_dm_icebreaker(
         self,
@@ -2263,7 +3140,7 @@ class XAutomationEngine:
             scope = target_scope if target_scope else page
 
             # 1. 查找私信入口按钮 (sendDM)
-            dm_btn = await scope.query_selector(
+            dm_btn_sel = (
                 'button[data-testid="sendDM"], '
                 '[data-testid="sendDM"], '
                 'button[aria-label*="Direct Message"], '
@@ -2271,8 +3148,12 @@ class XAutomationEngine:
                 'button[aria-label*="メッセージ"], '
                 'button[aria-label*="私信"]'
             )
+            dm_btn = await scope.query_selector(dm_btn_sel)
             if not dm_btn:
-                dm_btn = await page.query_selector('button[data-testid="sendDM"], [data-testid="sendDM"]')
+                try:
+                    dm_btn = await page.wait_for_selector(dm_btn_sel, timeout=3500)
+                except Exception:
+                    pass
 
             if not dm_btn:
                 self._print(f"  └─ ℹ️ [私信嗅探] 博主 @{handle} 未开放私信功能（未展示私信入口），优雅跳过")
@@ -2289,54 +3170,33 @@ class XAutomationEngine:
 
             # 3. 拟人点击发起私信
             self._print(f"  └─ ✉️ [发起私信] 正在点击私信信封，准备向 @{handle} 发送破冰消息...")
-            clicked = await safe_human_click(page, dm_btn, self.personality)
-            if not clicked and hasattr(dm_btn, "click"):
-                try:
-                    await dm_btn.click(timeout=3000, force=True)
-                    clicked = True
-                except Exception:
-                    try:
-                        await dm_btn.evaluate("el => el.click()")
-                        clicked = True
-                    except Exception:
-                        pass
+            clicked = await safe_human_click(page, dm_btn, self.personality, allow_dom_fallback=False)
             if not clicked:
-                self._print("  └─ ⚠️ 点击私信按钮无响应，跳过")
+                self._print("  └─ ⚠️ 物理点击私信按钮未响应，跳过")
                 return False
 
             await asyncio.sleep(random.uniform(1.2, 2.0))
 
-            # 4. 自动解锁私信密码/PIN 弹窗（若有）
-            await self._handle_dm_password_prompt_if_present(page)
-
-            # 5. 等待私信输入框就绪
             composer_sel = (
+                'textarea[data-testid="dm-composer-textarea"], '
+                'textarea[data-testid*="composer"], '
+                'div[data-testid="dm-composer-input-container"] textarea, '
+                'form[data-testid="dm-composer-form"] textarea, '
+                'textarea, '
                 'div[data-testid="dmComposerTextInput"], '
-                'aside[data-testid="DMDrawer"] div[role="textbox"], '
                 'div[role="dialog"] div[data-testid="dmComposerTextInput"], '
-                'div[role="dialog"] div[role="textbox"], '
+                'aside[data-testid="DMDrawer"] div[data-testid="dmComposerTextInput"], '
                 'div[data-testid="primaryColumn"] div[data-testid="dmComposerTextInput"], '
+                'div[data-testid="dmComposerTextInput"] [contenteditable="true"], '
+                'div[role="dialog"] [contenteditable="true"], '
+                'aside[data-testid="DMDrawer"] [contenteditable="true"], '
+                'div[data-testid="primaryColumn"] [contenteditable="true"], '
                 'div[role="textbox"][contenteditable="true"]'
             )
-            composer = None
-            try:
-                composer = await page.wait_for_selector(composer_sel, timeout=6000)
-            except Exception:
-                pass
 
+            # 4. 动态自适应等待输入框与弹窗嗅探（支持 Next 操作推进、权限提示及收件人校验延迟）
+            composer = await self._locate_dm_composer(page, handle=handle, timeout=22.0)
             if not composer:
-                if await self._handle_dm_password_prompt_if_present(page):
-                    try:
-                        composer = await page.wait_for_selector(composer_sel, timeout=4000)
-                    except Exception:
-                        pass
-
-            if not composer:
-                self._print(f"  └─ ℹ️ 未能定位到私信输入框（可能私信受阻或加载延迟），安全退出")
-                try:
-                    await page.keyboard.press("Escape")
-                except Exception:
-                    pass
                 return False
 
             # 6. AI 动态生成独一无二的破冰语句 (或使用传入的打招呼话术)
@@ -2361,9 +3221,12 @@ class XAutomationEngine:
                 )
 
             # 7. 拟人打字与短句连续送出（支持智能分段与退格纠错）
-            await self._send_dm_with_human_bursting(
+            burst_ok = await self._send_dm_with_human_bursting(
                 page, composer_sel, composer, icebreaker, handle
             )
+            if not burst_ok:
+                self._print(f"  └─ ⚠️ [私信未送出] 向博主 @{handle} 发送私信未能离膛，跳过记录")
+                return False
             await asyncio.sleep(random.uniform(2.0, 3.5))
 
             # 9. 记录动作与成功审计
@@ -2434,9 +3297,51 @@ class XAutomationEngine:
 
             await self._handle_dm_password_prompt_if_present(page)
 
-            conv_items = await page.query_selector_all('div[data-testid="conversation"], div[data-testid="cellInnerDiv"]:has(div[data-testid="conversation"])')
+            # 动态弹性等待会话列表就绪（规避网络或代理延迟导致的渲染滞后）
+            conv_items = []
+            poll_start = asyncio.get_event_loop().time()
+            conv_sel = (
+                'div[data-testid="conversation"], '
+                'div[data-testid="cellInnerDiv"]:has(div[data-testid="conversation"]), '
+                'div[data-testid="cellInnerDiv"]:has(a[href*="/messages/"]), '
+                'div[data-testid="cellInnerDiv"]:has(a[href*="/i/chat/"]), '
+                'div[data-testid="DMInbox"] div[data-testid="cellInnerDiv"], '
+                'section[role="region"] div[data-testid="cellInnerDiv"], '
+                'aside[aria-label*="Timeline: Messages" i] div[data-testid="cellInnerDiv"], '
+                'div[aria-label*="Timeline: Messages" i] div[data-testid="cellInnerDiv"], '
+                'div[aria-label*="私信" i] div[data-testid="cellInnerDiv"], '
+                'div[aria-label*="メッセージ" i] div[data-testid="cellInnerDiv"], '
+                'a[href*="/messages/"][role="link"], '
+                'a[href*="/i/chat/"][role="link"], '
+                'div[role="listitem"]'
+            )
+            while (asyncio.get_event_loop().time() - poll_start) < 10.0:
+                conv_items = await page.query_selector_all(conv_sel)
+                if conv_items:
+                    break
+                await asyncio.sleep(0.8)
+
+            # 若主收件箱暂无会话，嗅探并巡视私信请求 (Message requests)
             if not conv_items:
-                conv_items = await page.query_selector_all('div[role="listitem"]')
+                req_link = await page.query_selector(
+                    'a[href*="/messages/requests"], '
+                    'div[role="tab"]:has-text("Requests"), '
+                    'div[role="tab"]:has-text("请求"), '
+                    'div[role="tab"]:has-text("リクエスト"), '
+                    'span:has-text("Message requests"), '
+                    'span:has-text("私信请求"), '
+                    'span:has-text("メッセージリクエスト")'
+                )
+                if req_link and hasattr(req_link, "is_visible") and await req_link.is_visible():
+                    self._print("  └─ 📬 [收件箱巡视] 嗅探到待处理私信请求，正在切换深入巡检...")
+                    await safe_human_click(page, req_link, self.personality)
+                    await asyncio.sleep(random.uniform(2.5, 4.0))
+                    poll_req = asyncio.get_event_loop().time()
+                    while (asyncio.get_event_loop().time() - poll_req) < 8.0:
+                        conv_items = await page.query_selector_all(conv_sel)
+                        if conv_items:
+                            break
+                        await asyncio.sleep(0.8)
 
             if not conv_items:
                 self._print("  └─ ℹ️ [收件箱巡视] 当前未捕获到私信会话列表或暂无消息，巡检结束")
@@ -2474,9 +3379,12 @@ class XAutomationEngine:
                         continue
 
                     target_key = f"inbox:{handle_candidate.lower()}"
-                    if not await self._allow_action("dm", target_key):
+                    if not await self._allow_action("dm", ""):
                         self._print(f"  └─ ⚠️ [收件箱巡视] 今日私信限额已满，暂停自动回聊")
                         break
+
+                    if not await self._allow_action("dm", target_key):
+                        continue
 
                     self._print(f"  └─ ✉️ [打开会话] 正在进入与 @{handle_candidate} 的会话详情...")
                     if not await safe_human_click(page, item, self.personality):
@@ -2484,27 +3392,43 @@ class XAutomationEngine:
                     await asyncio.sleep(random.uniform(2.0, 3.5))
 
                     composer_sel = (
+                        'textarea[data-testid="dm-composer-textarea"], '
+                        'textarea[data-testid*="composer"], '
+                        'div[data-testid="dm-composer-input-container"] textarea, '
+                        'form[data-testid="dm-composer-form"] textarea, '
+                        'textarea, '
                         'div[data-testid="dmComposerTextInput"], '
                         'aside[data-testid="DMDrawer"] div[role="textbox"], '
                         'div[role="textbox"][contenteditable="true"]'
                     )
-                    composer = None
+                    # 若存在“接受请求” (Accept) 控件，优先轻点以转正会话
                     try:
-                        composer = await page.wait_for_selector(composer_sel, timeout=5000)
+                        accept_btn = await page.query_selector(
+                            'button[data-testid="dm-accept-button"], '
+                            'button:has-text("Accept"), '
+                            'button:has-text("同意"), '
+                            'button:has-text("許可"), '
+                            'button:has-text("承兑")'
+                        )
+                        if accept_btn and hasattr(accept_btn, "is_visible") and await accept_btn.is_visible():
+                            await safe_human_click(page, accept_btn, self.personality)
+                            await asyncio.sleep(1.0)
                     except Exception:
                         pass
 
-                    if not composer:
-                        if await self._handle_dm_password_prompt_if_present(page):
-                            composer = await page.wait_for_selector(composer_sel, timeout=4000)
-
+                    composer = await self._locate_dm_composer(page, handle=handle_candidate, timeout=14.0)
                     if not composer:
                         self._print(f"  └─ ⚠️ 未能定位到输入框，跳过本条会话")
                         continue
 
                     incoming_msg = last_line
                     conversation_bubbles = []
-                    msg_entries = await page.query_selector_all('div[data-testid="messageEntry"]')
+                    msg_entries = await page.query_selector_all(
+                        'div[data-testid="messageEntry"], '
+                        'div[data-testid="message-entry"], '
+                        'div[data-testid*="messageEntry"], '
+                        'div[data-testid="cellInnerDiv"]:has(span)'
+                    )
                     if msg_entries:
                         for me in msg_entries[-6:]:
                             me_t = (await me.inner_text() or "").strip()
@@ -2538,19 +3462,24 @@ class XAutomationEngine:
                     await asyncio.sleep(read_dwell)
 
                     # 拟人打字与短句连续送出（支持智能分段与退格纠错）
-                    await self._send_dm_with_human_bursting(
+                    reply_ok = await self._send_dm_with_human_bursting(
                         page, composer_sel, composer, ai_reply, handle_candidate
                     )
+                    if not reply_ok:
+                        self._print(f"  └─ ⚠️ [私信未送出] 向 @{handle_candidate} 发送回信未能离膛，跳过记录")
+                        continue
                     await asyncio.sleep(random.uniform(2.0, 3.0))
                     self._record_action("dm", target_key)
                     self._inbox_replied_cache.add(dedup_key)
+                    if len(self._inbox_replied_cache) > 1000:
+                        self._inbox_replied_cache = set(list(self._inbox_replied_cache)[-800:])
                     replied_count += 1
-                    self._print(f"  └─ ✅ [自动回聊成功] 成功向 @{handle_candidate} 送达回信！")
+                    self._print(f"  └─ ✅ [自动回聊成功] 成功向 @{handle_candidate} 送达回信: \"{ai_reply}\"")
 
                     await self._sleep_with_control(random.uniform(12.0, 20.0))
 
                 except Exception as c_err:
-                    self._print(f"  └─ ⚠️ 处理单个会话偶发轻微异常，跳过: {c_err}")
+                    self._print(f"  └─ ⚠️ [私信回聊异常] @{handle_candidate} 会话处理异常，跳过: {c_err}")
                     continue
 
         except CONTROL_EXCEPTION_TYPES:
@@ -2575,7 +3504,7 @@ class XAutomationEngine:
             notif_link = await page.query_selector('a[data-testid="AppTabBar_Notifications_Link"], a[href="/notifications"]')
             navigated = False
             if notif_link and await is_element_fully_loaded(notif_link):
-                if await safe_human_click(page, notif_link, self.personality):
+                if await safe_human_click(page, notif_link, self.personality, allow_dom_fallback=False):
                     navigated = True
                     await asyncio.sleep(random.uniform(2.5, 4.0))
 
@@ -2591,8 +3520,9 @@ class XAutomationEngine:
             if not hasattr(self, "_followback_greeted_cache"):
                 self._followback_greeted_cache = set()
 
+            seen_candidates = set()
             candidates: list[str] = []
-            for cell in notif_cells[:12]:
+            for cell in notif_cells[:15]:
                 cell_text = (await cell.inner_text() or "").strip()
                 if not cell_text:
                     continue
@@ -2610,8 +3540,15 @@ class XAutomationEngine:
                     href = href.strip().lstrip("/")
                     if "/" in href:
                         href = href.split("/")[0]
-                    if href and href.lower() not in ["notifications", "home", "explore", "messages", "i"]:
-                        if href.lower() not in candidates:
+                    if href and href.lower() not in ["notifications", "home", "explore", "messages", "i", "settings"]:
+                        h_lower = href.lower()
+                        if not hasattr(self, "_confirmed_followers_set"):
+                            self._confirmed_followers_set = set()
+                        self._confirmed_followers_set.add(h_lower)
+                        if hasattr(self, "user_cache"):
+                            self.user_cache.setdefault(h_lower, {})["followed_by"] = True
+                        if h_lower not in seen_candidates:
+                            seen_candidates.add(h_lower)
                             candidates.append(href)
                             break
 
@@ -2622,15 +3559,25 @@ class XAutomationEngine:
                     break
 
                 target_key = f"handle:{handle.lower()}"
+                greet_key = f"dm_greeted:{handle.lower()}"
                 if handle.lower() in self._followback_greeted_cache:
                     continue
 
-                if getattr(self, "history_pool", None) and self.history_pool.is_visited(self.tag, handle.lower()):
+                if getattr(self, "history_pool", None) and self.history_pool.is_visited(self.tag, greet_key):
+                    self._print(f"  └─ ℹ️ [历史记忆排查] 博主 @{handle} 此前已发送过回关问候，规避重复打扰，跳过")
                     continue
 
-                if not await self._allow_action("dm", target_key):
+                # 检查全局私信配额是否已达上限
+                if not await self._allow_action("dm", ""):
                     self._print("  └─ ⚠️ [回关招呼] 今日私信限额已达上限，暂停发起新招呼")
                     break
+
+                # 检查该特定博主今日是否已触达，若已触达则跳过该博主继续下一位
+                if not await self._allow_action("dm", target_key):
+                    continue
+
+                # 记录本轮排查缓存，避免在同一轮巡检中反复对同一博主发起导航
+                self._followback_greeted_cache.add(handle.lower())
 
                 self._print(f"  └─ 🚀 [回关打招呼] 准备进入博主 @{handle} 主页发起私信招呼...")
                 try:
@@ -2668,9 +3615,8 @@ class XAutomationEngine:
 
                     if sent_ok:
                         greeted_count += 1
-                        self._followback_greeted_cache.add(handle.lower())
                         if getattr(self, "history_pool", None):
-                            self.history_pool.mark_visited(self.tag, handle.lower())
+                            self.history_pool.mark_visited(self.tag, greet_key)
                         self._print(f"  └─ 🎉 [回关招呼成功] 成功向回关博主 @{handle} 送达私信问候！")
 
                 except Exception as g_err:
@@ -2708,7 +3654,7 @@ class XAutomationEngine:
             self._print("🔔 [拟人生活流] 顺手点击通知栏 (Notifications) 查看是否有互动提醒...")
             notif_link = await page.query_selector('a[data-testid="AppTabBar_Notifications_Link"], a[href="/notifications"]')
             if notif_link and await is_element_fully_loaded(notif_link):
-                if await safe_human_click(page, notif_link, self.personality):
+                if await safe_human_click(page, notif_link, self.personality, allow_dom_fallback=False):
                     await asyncio.sleep(random.uniform(2.5, 4.0))
                     await self._scroll_with_control(page, distance=random.randint(150, 250))
                     await asyncio.sleep(random.uniform(1.5, 2.5))
@@ -2735,11 +3681,11 @@ class XAutomationEngine:
                             pass
                     if not is_in_card:
                         self._print("🖼️ [富媒体消费] 首页闲逛：点击查看推文大图，模拟真实人类浏览...")
-                        if await safe_human_click(page, target_img, self.personality):
+                        if await safe_human_click(page, target_img, self.personality, allow_dom_fallback=False):
                             await self._sleep_with_control(random.uniform(2.8, 4.5))
                             close_btn = await page.query_selector('button[aria-label="Close"], button[aria-label="关闭"], div[aria-label="Close"]')
                             if close_btn and await is_element_fully_loaded(close_btn):
-                                await safe_human_click(page, close_btn, self.personality)
+                                await safe_human_click(page, close_btn, self.personality, allow_dom_fallback=False)
                             else:
                                 keyboard = getattr(page, "keyboard", None)
                                 if keyboard:
@@ -2778,7 +3724,7 @@ class XAutomationEngine:
                     show_more_sel = 'a[data-testid="tweet-text-show-more-link"], button:has-text("Show more"), [role="button"]:has-text("Show more"), [role="button"]:has-text("显示更多"), [role="button"]:has-text("もっと見る")'
                     show_more_btn = await article.query_selector(show_more_sel)
                     if show_more_btn and await is_element_fully_loaded(show_more_btn):
-                        if await safe_human_click(page, show_more_btn, self.personality):
+                        if await safe_human_click(page, show_more_btn, self.personality, allow_dom_fallback=False):
                             read_more_pause = random.uniform(1.2, 2.0)
                             self._print(f"  └─ 📖 [拟人深入阅读] 顺手展开长推文阅览中 ({read_more_pause:.1f}s)...")
                             await self._sleep_with_control(read_more_pause)
@@ -2798,11 +3744,11 @@ class XAutomationEngine:
                                 is_in_card = await img_el.evaluate("el => Boolean(el.closest('[data-testid*=\"card\"], a[target=\"_blank\"]'))")
                             except Exception:
                                 pass
-                        if not is_in_card and await safe_human_click(page, img_el, self.personality):
+                        if not is_in_card and await safe_human_click(page, img_el, self.personality, allow_dom_fallback=False):
                             await self._sleep_with_control(random.uniform(2.0, 3.2))
                             close_btn = await page.query_selector('button[aria-label="Close"], button[aria-label="关闭"], div[aria-label="Close"]')
                             if close_btn and await is_element_fully_loaded(close_btn):
-                                await safe_human_click(page, close_btn, self.personality)
+                                await safe_human_click(page, close_btn, self.personality, allow_dom_fallback=False)
                             else:
                                 keyboard = getattr(page, "keyboard", None)
                                 if keyboard:
@@ -2915,6 +3861,26 @@ class XAutomationEngine:
         except Exception as err:
             self.logger.debug("_verify_follow_success error: %s", err)
             return True, "VERIFY_ERROR_FALLBACK"
+
+    async def _handle_follow_verification_outcome(self, page: Any, handle: str, follow_ok: bool, follow_reason: str) -> None:
+        """统一处理关注后置状态核验与静默回退/限流熔断保护"""
+        if follow_ok:
+            self._consecutive_silent_rejections = 0
+            return
+        if follow_reason == "SILENT_REJECTION":
+            self._consecutive_silent_rejections += 1
+            self._print(
+                f"  └─ ⚠️ [静默拒绝预警] @{handle} 关注未生效并回退 "
+                f"(连续 {self._consecutive_silent_rejections}/2 次)"
+            )
+            if self._consecutive_silent_rejections >= 2:
+                self._consecutive_silent_rejections = 0
+                await self._trigger_follow_limit_circuit_break(
+                    page,
+                    f"SILENT_FOLLOW_REJECTION_STREAK ({handle})",
+                )
+        elif "RATE_LIMITED" in follow_reason:
+            await self._trigger_follow_limit_circuit_break(page, follow_reason)
 
     def _is_x_page_url(self, url: str) -> bool:
         u = str(url or "").lower()
@@ -3178,6 +4144,33 @@ class XAutomationEngine:
         except Exception as e:
             self.logger.debug("CDP 焦点仿真启用提示: %s", e)
 
+    def _mark_session_processed(self, handle_lower: str) -> None:
+        """记录会话级已处理账号并按 FIFO 上限裁剪，避免长期挂机内存无限增长"""
+        if not handle_lower:
+            return
+        if handle_lower not in self._session_processed_handles:
+            self._session_processed_handles.add(handle_lower)
+            if not hasattr(self, "_session_processed_order"):
+                self._session_processed_order = deque()
+            self._session_processed_order.append(handle_lower)
+        while len(self._session_processed_handles) > 10000 and self._session_processed_order:
+            oldest = self._session_processed_order.popleft()
+            self._session_processed_handles.discard(oldest)
+        while len(self._session_processed_handles) > 10000:
+            self._session_processed_handles.pop()
+
+    async def _prepare_sub_page(self, sub_page: Any, config: AutomationConfig) -> None:
+        """为子标签页完整挂载监听器、省流阻断、焦点仿真与 CDP 时区/语言对齐"""
+        if sub_page is None:
+            return
+        try:
+            self._setup_page_listeners(sub_page)
+        except Exception:
+            pass
+        await self._ensure_video_stream_blocking(sub_page, config)
+        await self._ensure_page_focus_emulation(sub_page)
+        await self._ensure_cdp_locale_and_timezone_override(sub_page, config)
+
     async def _ensure_cdp_locale_and_timezone_override(self, page: Any, config: AutomationConfig) -> None:
         """🛡️ CDP 动态时区与语言覆盖（消灭 IP 与时区地域冲突指纹）：
         当用户开启该配置时，通过 CDP 向当前页面内核注入 Emulation.setTimezoneOverride 与 Emulation.setLocaleOverride，
@@ -3188,11 +4181,33 @@ class XAutomationEngine:
         try:
             if getattr(page, "_cdp_timezone_attached", None) is True:
                 return
+
+            tz_choice = str(getattr(config, "cdp_override_timezone", "auto") or "auto").strip()
+            cached_tz = getattr(self, "_cached_detected_timezone", None)
+            cached_loc = getattr(self, "_cached_detected_locale", None)
+
+            if getattr(self, "_native_tz_verified", False) and tz_choice.lower() == "auto":
+                setattr(page, "_cdp_timezone_attached", True)
+                return
+
+            if not (tz_choice.lower() == "auto" and cached_tz):
+                try:
+                    current_tz = await page.evaluate("() => Intl.DateTimeFormat().resolvedOptions().timeZone")
+                except Exception:
+                    current_tz = ""
+
+                # 若老谷浏览器底层已对齐为非本机时区（如 Asia/Tokyo, America/New_York 等），直接信任底层配置，不再用 CDP 二次覆盖
+                if isinstance(current_tz, str) and current_tz and current_tz not in {"Asia/Shanghai", "Asia/Chongqing", "PRC", "UTC", "Etc/UTC"}:
+                    self._cached_detected_timezone = current_tz
+                    self._native_tz_verified = True
+                    setattr(page, "_cdp_timezone_attached", True)
+                    self._print(f"🛡️ [指纹协同] 检测到老谷浏览器底层已对齐时区 ({current_tz})，跳过外层 CDP 重复覆盖")
+                    return
+
             context = getattr(page, "context", None)
             if not context or not hasattr(context, "new_cdp_session"):
                 return
 
-            tz_choice = str(getattr(config, "cdp_override_timezone", "auto") or "auto").strip()
             target_timezone = tz_choice
             target_locale = getattr(config, "cdp_override_locale", "") or ""
 
@@ -3320,9 +4335,10 @@ class XAutomationEngine:
                     elif detected_cc and detected_cc in country_tz_map:
                         target_timezone, target_locale = country_tz_map[detected_cc]
                     else:
-                        # 探测超时或无代理，默认使用出海首选日本东京
-                        target_timezone = "Asia/Tokyo"
-                        target_locale = "ja-JP"
+                        # 探测超时或未返回有效归属地时，禁止静默强改 Tokyo，保持浏览器原生配置以免出现时区/IP 地区错配
+                        self._print("⚠️ [代理出口IP探测失败] 未获取到出口时区，保持浏览器原生时区与语言配置（跳过 CDP 强改）")
+                        self.logger.warning("Proxy GeoIP probe failed in auto mode; keeping browser startup timezone/locale")
+                        return
 
                     self._cached_detected_timezone = target_timezone
                     self._cached_detected_locale = target_locale
@@ -3370,18 +4386,25 @@ class XAutomationEngine:
                         await cdp.send("Emulation.setLocaleOverride", {"locale": target_locale})
                     except Exception as loc_err:
                         self.logger.debug("CDP 语言覆盖忽略 (可能当前内核不支持或已对齐): %s", loc_err)
+                geo_applied: tuple[float, float] | None = None
                 if getattr(config, "cdp_geolocation_override_enabled", True) and target_timezone in tz_geo_map:
-                    lat, lon = tz_geo_map[target_timezone]
+                    base_lat, base_lon = tz_geo_map[target_timezone]
+                    stable_key = f"{self.tag or 'default'}:{target_timezone}"
+                    geo_rng = random.Random(hashlib.md5(stable_key.encode("utf-8")).hexdigest())
+                    lat = round(base_lat + geo_rng.uniform(-0.035, 0.035), 5)
+                    lon = round(base_lon + geo_rng.uniform(-0.035, 0.035), 5)
+                    accuracy_m = geo_rng.randint(40, 120)
+                    geo_applied = (lat, lon)
                     try:
                         await cdp.send("Emulation.setGeolocationOverride", {
                             "latitude": lat,
                             "longitude": lon,
-                            "accuracy": 100,
+                            "accuracy": accuracy_m,
                         })
                     except Exception as geo_err:
                         self.logger.debug("CDP 地理位置覆盖忽略: %s", geo_err)
             setattr(page, "_cdp_timezone_attached", True)
-            geo_info = f" GPS: {tz_geo_map[target_timezone]}" if getattr(config, "cdp_geolocation_override_enabled", True) and target_timezone in tz_geo_map else ""
+            geo_info = f" GPS: {geo_applied}" if getattr(config, "cdp_geolocation_override_enabled", True) and target_timezone in tz_geo_map else ""
             self._print(f"🛡️ [CDP防风控] 已成功动态覆盖浏览器时区/语言/GPS: {target_timezone} ({target_locale or '默认'}{geo_info})")
             self.logger.info("CDP 动态时区与语言覆盖成功: timezone=%s locale=%s%s", target_timezone, target_locale, geo_info)
         except Exception as e:
@@ -3407,7 +4430,6 @@ class XAutomationEngine:
             "*://video.twimg.com/*",
             "*.mp4*",
             "*.m3u8*",
-            "*.ts*",
         ]
 
         # 1. CDP 协议层底层丢弃 (C++ 级别拦截，零 Python 性能开销)
@@ -3421,10 +4443,10 @@ class XAutomationEngine:
         except Exception as cdp_err:
             self.logger.debug("CDP 视频流阻断指令提示: %s", cdp_err)
 
-        # 2. Playwright 路由层双重拦截兜底 (精准匹配视频 CDN 与多媒体分片)
+        # 2. Playwright 路由层双重拦截兜底 (精准匹配视频 CDN 与多媒体分片，排除 .ts 防止误伤前端脚本)
         try:
             if hasattr(page, "route"):
-                video_regex = re.compile(r"(video\.twimg\.com|\.(mp4|m3u8|ts)(\?|$))", re.IGNORECASE)
+                video_regex = re.compile(r"(video\.twimg\.com|\.(mp4|m3u8)(\?|$))", re.IGNORECASE)
 
                 async def _abort_video_request(route: Any) -> None:
                     try:
@@ -3437,7 +4459,7 @@ class XAutomationEngine:
             self.logger.debug("路由级视频流阻断提示: %s", route_err)
 
         self._print("⚡ [性能加速·极速省流] 已启用非必要大体积视频流阻断 (降低 60% 内存与显存占用，防多开卡屏)")
-        self.logger.info("Video stream blocking active: video.twimg.com & *.mp4/*.m3u8/*.ts blocked via CDP & route")
+        self.logger.info("Video stream blocking active: video.twimg.com & *.mp4/*.m3u8 blocked via CDP & route")
 
     async def _ensure_on_track_and_clean_tabs(self, page: Any, current_keyword: str = "") -> bool:
         """多标签实时巡检与脱轨自愈：
@@ -3574,7 +4596,7 @@ class XAutomationEngine:
             err_msg=f"触发平台关注上限熔断: {detail or '已达平台关注上限'}",
             auto_pause=True,
         )
-        raise RateLimitPause(1800, reason=self._risk_reason)
+        raise RateLimitPause(self._next_risk_pause_seconds(1800), reason=self._risk_reason)
 
     async def _assert_no_challenge(self, page: Any) -> None:
         await self._check_run_control()
@@ -3584,8 +4606,8 @@ class XAutomationEngine:
             risk = self._risk_reason
             self._risk_reason = ""
             self._print(f"🚨 触发限流/风险阻断保护: {risk}")
-            pause_dur = 1800 if any(k in risk for k in ["Limit", "RESTRICTED", "1800", "上限"]) else 900
-            raise RateLimitPause(pause_dur, reason=risk)
+            base_dur = 1800 if any(k in risk for k in ["Limit", "RESTRICTED", "1800", "上限"]) else 900
+            raise RateLimitPause(self._next_risk_pause_seconds(base_dur), reason=risk)
 
         current_url = getattr(page, "url", "").lower()
         if any(kw in current_url for kw in ["account/access", "challenge", "captcha", "turnstile", "account/locked", "consent_flow"]):
@@ -4027,9 +5049,7 @@ class XAutomationEngine:
             if btn:
                 self._print("🔄 尝试拟人点击【重试】按钮恢复页面推文流...")
                 try:
-                    click_ok = await safe_human_click(page, btn, self.personality)
-                    if not click_ok and hasattr(btn, "click"):
-                        await btn.click(timeout=3000)
+                    click_ok = await safe_human_click(page, btn, self.personality, allow_dom_fallback=False)
                 except Exception as click_err:
                     self.logger.debug("点击重试按钮异常: %s", click_err)
 
@@ -4209,22 +5229,37 @@ class XAutomationEngine:
 
 
     async def _execute_natural_roaming(self, page: Any, config: AutomationConfig) -> int:
-        """自然摸鱼与行为噪声注入：随机切回 X 首页推荐流摸鱼闲逛，打破单一搜索路径指纹。"""
+        """自然摸鱼与行为噪声注入：在独立子标签页浏览首页推荐流，保留主页面搜索轨道不中断。"""
         if not getattr(config, "natural_roaming_enabled", True):
             return 0
-        self._print("🛋️ [自然摸鱼] 注入行为噪声：随机访问首页推荐流摸鱼闲逛 15~25 秒，打乱纯搜索行为指纹...")
+        self._print("🛋️ [自然摸鱼] 注入行为噪声：在子标签页随机访问首页推荐流摸鱼 15~25 秒，保留主搜索流现场...")
+        roam_page = None
         try:
-            likes_added = await self._browse_home_feed(page, config)
-            self._print("✅ [自然摸鱼] 首页闲逛结束，平滑拉回目标搜索轨道...")
-            if config.keyword:
-                await self.navigate_to_keyword_search(page, config.keyword)
-                await asyncio.sleep(random.uniform(2.5, 4.0))
+            context = getattr(page, "context", None)
+            if context is not None and hasattr(context, "new_page"):
+                roam_page = await context.new_page()
+                await self._prepare_sub_page(roam_page, config)
+                likes_added = await self._browse_home_feed(roam_page, config)
+            else:
+                likes_added = await self._browse_home_feed(page, config)
+            self._print("✅ [自然摸鱼] 首页闲逛结束，平滑切回主搜索轨道...")
             return likes_added
         except CONTROL_EXCEPTION_TYPES:
             raise
         except Exception as e:
             self.logger.debug("自然摸鱼执行异常: %s", e)
             return 0
+        finally:
+            if roam_page is not None:
+                try:
+                    await roam_page.close()
+                except Exception:
+                    pass
+            try:
+                if page is not None and hasattr(page, "bring_to_front"):
+                    await page.bring_to_front()
+            except Exception:
+                pass
 
     def _calculate_turbo_cooldown(self) -> tuple[float, str]:
         """【极速模式拟人时间调频引擎】
@@ -4300,7 +5335,7 @@ class XAutomationEngine:
                 test_id = (await like_btn.get_attribute("data-testid") or "").lower()
                 aria_label = (await like_btn.get_attribute("aria-label") or "").lower()
                 if test_id != "unlike" and not any(k in aria_label for k in ["liked", "已赞", "いいね済", "取り消す", "undo"]):
-                    if await safe_human_click(page, like_btn, self.personality):
+                    if await safe_human_click(page, like_btn, self.personality, allow_dom_fallback=False):
                         self._record_action("like", target_key)
                         self._print(f"  └─ 🎲 [拟人掩护点赞] 博主 @{handle} 虽未达标 ({reason})，偶发随手点赞推文以扰动行为熵 (模拟真人浏览)")
                         await asyncio.sleep(random.uniform(1.2, 2.5))
@@ -4475,6 +5510,21 @@ class XAutomationEngine:
             if not any(domain in url for domain in ["x.com/i/api/", "api.twitter.com", "api.x.com"]):
                 return
 
+            if status == 200:
+                core_throttle_apis = ["CreateFriendship", "FavoriteTweet", "Followers", "UserBy"]
+                if any(api_kw in url for api_kw in core_throttle_apis):
+                    try:
+                        headers = getattr(response, "headers", {}) or {}
+                        rem_str = headers.get("x-rate-limit-remaining")
+                        if rem_str is not None:
+                            rem = int(rem_str)
+                            if rem <= 2:
+                                self.logger.warning("推特核心接口 %s 余量告急 (x-rate-limit-remaining: %d)，触发 60 秒主动降速冷却", url[:80], rem)
+                                self._print(f"⚠️ [主动流控] 核心接口余量告急 (剩余配额: {rem})，触发 60 秒轻度降速缓冲，避免触发 429 风控")
+                                self._soft_rate_limit_sleep = 60.0
+                    except Exception:
+                        pass
+
             if status == 429:
                 # 排除非核心的后台小红点/未读数轮询接口 (ViewerBadgeCounts 等前端非致命遥测)
                 if any(ign in url for ign in ["ViewerBadgeCounts", "BadgeCount", "useFetch", "QuickPromote"]):
@@ -4596,10 +5646,14 @@ class XAutomationEngine:
                                 "description": u_info.get("description", ""),
                                 "name": u_info.get("name", ""),
                                 "verified": u_info.get("verified", False),
+                                "followed_by": u_info.get("followed_by", False),
                                 "protected": u_info.get("protected", False),
+                                "created_at": u_info.get("created_at", ""),
                                 "website": u_info.get("website", ""),
                                 "urls": u_info.get("urls", []),
                             }
+                            while len(self.user_cache) > 5000:
+                                self.user_cache.pop(next(iter(self.user_cache)), None)
 
                     # ⚡ 底层数据流极速透视与博主资料池秒级刷新
                     self._parse_and_cache_scout_candidates(json_data, self._active_config)
@@ -4815,6 +5869,53 @@ class XAutomationEngine:
         if isinstance(statuses, int) and statuses > config.max_statuses_threshold and config.max_statuses_threshold > 0 and statuses != -1:
             return False, f"发帖量 ({statuses}) 超出预设门槛 ({config.max_statuses_threshold})"
 
+        # 4.5 活跃度与必回关倾向过滤（剔除高赞爆帖、无推文僵尸号与只吸粉不回关的高冷大号）
+        fav_cnt = int(cand.get("favorite_count", 0) or 0)
+        rt_cnt = int(cand.get("retweet_count", 0) or 0)
+        rep_cnt = int(cand.get("reply_count", 0) or 0)
+        total_eng = fav_cnt + rt_cnt + rep_cnt
+        max_eng_cfg = int(getattr(config, "max_engagement_threshold", 0) or 0)
+        if max_eng_cfg > 0 and total_eng > max_eng_cfg:
+            return False, f"单帖总互动量 ({total_eng}) 超出预设门槛 ({max_eng_cfg})"
+        if fav_cnt > 20:
+            return False, f"单帖点赞数过高 ({fav_cnt} > 20)，通知易被淹没，回关率低"
+
+        if isinstance(statuses, int) and 0 <= statuses < 3 and getattr(config, "filter_bot_accounts", True):
+            return False, f"发帖过少 ({statuses} 条)，缺乏可点赞原创内容"
+
+        if isinstance(followers, int) and getattr(config, "filter_bot_accounts", True):
+            if 0 <= followers < 5:
+                return False, f"粉丝数过低 ({followers} < 5)，疑似一次性小号"
+            if 5 <= followers < 15:
+                # 5~14 粉丝号仅放行具备真实活跃关注行为的新手，防止误杀刚起号的真用户
+                if not (isinstance(friends, int) and friends >= 10 and isinstance(statuses, int) and statuses >= 3):
+                    return False, f"粉丝数过低 ({followers} < 15) 且缺乏活跃互动记录"
+
+        if isinstance(followers, int) and isinstance(friends, int) and followers >= 15 and friends >= 0:
+            follow_ratio = friends / max(1, followers)
+            if follow_ratio < 0.45:
+                return False, f"关注/粉丝比过低 ({follow_ratio:.2f})，大概率不回关"
+
+        # 4.6 极端突击新号 / 狂关注群发号 / 营销标签堆砌过滤（阈值保持克制，严防误杀真实散户）
+        if getattr(config, "filter_bot_accounts", True):
+            if isinstance(friends, int) and isinstance(followers, int) and friends > 3500 and (friends / max(1, followers)) > 20.0:
+                return False, f"极端狂关注比例异常 (关注 {friends} / 粉丝 {followers})，高疑似采集群发机"
+
+            raw_created = str(cand.get("created_at") or "").strip()
+            if raw_created:
+                try:
+                    created_dt = datetime.strptime(raw_created, "%a %b %d %H:%M:%S %z %Y")
+                    acct_age_days = (datetime.now(timezone.utc) - created_dt).total_seconds() / 86400.0
+                    if acct_age_days < 3.0:
+                        return False, f"新注册突击号 (账龄 {acct_age_days:.1f} 天 < 3 天)，高风险暂避"
+                except Exception:
+                    pass
+
+        if tweet_text:
+            hashtag_count = len(re.findall(r"#[^\s#]+", tweet_text))
+            if hashtag_count >= 6:
+                return False, f"推文含过多标签 ({hashtag_count} >= 6)，高疑似促销/抽奖引流贴"
+
         # 5. 认证号 (蓝勾/金勾) 过滤
         if getattr(config, "filter_verified_accounts", True) and is_verified:
             return False, "已认证账号 (蓝勾/金勾/官方账号)"
@@ -4839,6 +5940,29 @@ class XAutomationEngine:
 
         return True, "优质准入目标"
 
+    @staticmethod
+    def _score_scout_candidate(cand: dict[str, Any]) -> float:
+        """为候选博主计算回关意愿与触达优先级评分，用于搜索流候选排序"""
+        followers = int(cand.get("followers_count", -1) or -1)
+        friends = int(cand.get("friends_count", -1) or -1)
+        fav_cnt = int(cand.get("favorite_count", 0) or 0)
+        score = 50.0
+        if followers > 0 and friends >= 0:
+            ratio = friends / max(1, followers)
+            if 0.9 <= ratio <= 3.5:
+                score += 25.0
+            elif ratio >= 0.6:
+                score += 12.0
+            elif ratio < 0.45:
+                score -= 20.0
+        if 15 <= followers <= 350:
+            score += 15.0
+        elif followers > 600:
+            score -= 10.0
+        if fav_cnt <= 8:
+            score += 10.0
+        return score
+
     def _parse_and_cache_scout_candidates(self, json_data: dict, config: AutomationConfig | None = None) -> int:
         """解析并缓存底层数据流中的博主，若开启透视预筛则在内存中完成秒级质检."""
         try:
@@ -4847,7 +5971,11 @@ class XAutomationEngine:
                 return 0
 
             cfg = config or self._active_config
-            scout_enabled = bool(cfg and getattr(cfg, "graphql_scout_filter_enabled", True))
+            scout_enabled = bool(
+                cfg
+                and getattr(cfg, "graphql_scout_filter_enabled", True)
+                and getattr(cfg, "outreach_mode", "") != "chat_only"
+            )
 
             new_qualified = 0
             new_rejected = 0
@@ -4868,7 +5996,9 @@ class XAutomationEngine:
                     "description": item.get("description", ""),
                     "name": item.get("name", ""),
                     "verified": item.get("verified", False),
+                    "followed_by": item.get("followed_by", False),
                     "protected": item.get("protected", False),
+                    "created_at": item.get("created_at", ""),
                     "website": item.get("website", ""),
                     "urls": item.get("urls", []),
                 }
@@ -4893,13 +6023,20 @@ class XAutomationEngine:
             elif not scout_enabled and len(items) > 0:
                 self.logger.debug("已将底层数据流中的 %s 位博主指标同步至内存缓存 (加速名片质检)", len(items))
 
+            while len(self.user_cache) > 5000:
+                self.user_cache.pop(next(iter(self.user_cache)), None)
+            while len(self._scout_candidates) > 2000:
+                self._scout_candidates.pop(next(iter(self._scout_candidates)), None)
+            while len(self._scout_rejection_reasons) > 5000:
+                self._scout_rejection_reasons.pop(next(iter(self._scout_rejection_reasons)), None)
+
             return len(items)
         except Exception as e:
             self.logger.debug("解析底层数据流透视候选异常: %s", e)
             return 0
 
     async def _clean_unreciprocated_follows(self, page: Any, config: AutomationConfig, max_unfollow: int = 5) -> int:
-        """扫描自身关注列表，优雅取关超期未回关的博主以维护关注/粉丝比 (支持多屏滚动分页巡检与弹窗安全闭环)."""
+        """优雅取关超期未回关的博主以维护关注/粉丝比 (支持主页直访/GraphQL透视与安全闭环)."""
         if getattr(config, "dry_run", False):
             self._print("🔎 预演模式：跳过自动清理未回关博主动作")
             return 0
@@ -4914,135 +6051,134 @@ class XAutomationEngine:
             self._print(f"🧹 [比例维护] 当前暂无关注超过 {config.unfollow_threshold_days} 天的博主，跳过清理")
             return 0
 
-        self._print(f"🧹 [比例维护] 启动关注比例健康检查：检测到 {len(old_handles)} 位关注超 {config.unfollow_threshold_days} 天的目标，开始巡检回关状态...")
+        self._print(f"🧹 [比例维护] 启动关注比例健康检查：检测到 {len(old_handles)} 位关注超 {config.unfollow_threshold_days} 天的目标，开始精准巡检回关状态...")
         unfollowed_count = 0
-        scanned_handles: set[str] = set()
-        max_scroll_pages = 4  # 最多下滚 4 屏深度扫描
+        target_check_handles = list(old_handles)[:max_unfollow * 3]
 
         try:
-            if not self.my_username:
-                self.my_username = await self._get_my_username(page)
-            if not self.my_username:
-                return 0
-
-            following_url = f"https://x.com/{self.my_username}/following"
-            curr_url_lower = str(getattr(page, "url", "") or "").lower()
-            if f"/{self.my_username.lower()}/following" not in curr_url_lower:
-                await self._safe_goto(page, following_url, wait_until="domcontentloaded", timeout=15000)
-                await asyncio.sleep(3.0)
-
-            for scroll_page in range(max_scroll_pages):
+            for handle in target_check_handles:
                 if unfollowed_count >= max_unfollow:
                     break
+                clean_handle = handle.lstrip("@").strip()
+                if not clean_handle:
+                    continue
 
-                user_cells = await page.query_selector_all('div[data-testid="UserCell"]')
-                if not user_cells:
-                    break
+                # 1. 优先从内存缓存中透视 UserBy 信息 (零网络开销判定)
+                cached_u = getattr(self, "user_cache", {}).get(clean_handle.lower(), {})
+                if cached_u.get("followed_by") is True:
+                    self._print(f"  └─ 🤝 [缓存透视] 博主 @{clean_handle} 已回关，保留关注并记录学习成果")
+                    if getattr(self, "history_pool", None):
+                        self.history_pool.remove_handle(account_key, clean_handle)
+                    if getattr(self, "authenticity_learner", None):
+                        self.authenticity_learner.record_feedback(clean_handle, followed_back=True)
+                    continue
 
-                new_cells_in_page = 0
-                for cell in user_cells:
-                    if unfollowed_count >= max_unfollow:
-                        break
+                # 2. 直访主页核查 (采用独立子标签页，不破坏当前主页面 DOM 与滚动深度)
+                sub_page = None
+                confirmation_opened = False
+                try:
+                    sub_page = await page.context.new_page()
+                    await self._prepare_sub_page(sub_page, config)
+                    await self._safe_goto(sub_page, f"https://x.com/{clean_handle}", wait_until="domcontentloaded", timeout=15000)
+                    await asyncio.sleep(random.uniform(1.8, 2.8))
 
+                    # 检查头部回关指示器 (div[data-testid="userFollowIndicator"] 或相关文案)
+                    indicator = await sub_page.query_selector('div[data-testid="userFollowIndicator"]')
+                    header_text = ""
                     try:
-                        link = await cell.query_selector('a[href^="/"]')
-                        if not link:
-                            continue
-                        href = await link.get_attribute("href") or ""
-                        handle = href.strip("/").split("/")[0].split("?")[0].lower()
-                        if not handle or handle == self.my_username.lower():
-                            continue
+                        header_el = await sub_page.query_selector('div[data-testid="UserProfileHeader_Items"]') or await sub_page.query_selector('div[data-testid="primaryColumn"]')
+                        if header_el:
+                            header_text = (await header_el.inner_text() or "").lower()
+                    except Exception:
+                        pass
 
-                        if handle in scanned_handles:
-                            continue
-                        scanned_handles.add(handle)
-                        new_cells_in_page += 1
+                    is_following_back = (
+                        indicator is not None or
+                        "follows you" in header_text or
+                        "关注了你" in header_text or
+                        "フォローされています" in header_text
+                    )
 
-                        if handle not in old_handles:
-                            continue
-
-                        indicator = await cell.query_selector('div[data-testid="userFollowIndicator"]')
-                        cell_text = (await cell.inner_text() or "").lower()
-                        is_following_back = (
-                            indicator is not None or
-                            "follows you" in cell_text or
-                            "关注了你" in cell_text or
-                            "フォローされています" in cell_text
-                        )
-
-                        if is_following_back:
-                            continue
-
-                        # 🛡️ 接入自动化安全守卫准入校验
-                        if not await self._allow_action("unfollow", f"handle:{handle}"):
-                            self._print(f"  └─ ⏸️ [安全守卫] 取关操作已达限额或处于熔断保护状态，跳过 @{handle}")
-                            continue
-
-                        unfollow_btn = await cell.query_selector('button[data-testid$="-unfollow"]')
-                        if not unfollow_btn:
-                            btns = await cell.query_selector_all('button')
-                            for b in btns:
-                                label = (await b.get_attribute("aria-label") or "") + (await b.inner_text() or "")
-                                if any(w in label for w in ["Following", "正在关注", "フォロー中"]):
-                                    unfollow_btn = b
-                                    break
-
-                        if unfollow_btn and await is_element_fully_loaded(unfollow_btn):
-                            confirmation_opened = False
-                            try:
-                                if await safe_human_click(page, unfollow_btn, self.personality):
-                                    confirmation_opened = True
-                                    await asyncio.sleep(random.uniform(0.8, 1.5))
-                                    confirm_btn = None
-                                    try:
-                                        confirm_btn = await page.wait_for_selector(
-                                            'button[data-testid="confirmationSheetConfirm"]',
-                                            timeout=3000
-                                        )
-                                    except Exception:
-                                        confirm_btn = await page.query_selector('button[data-testid="confirmationSheetConfirm"]')
-                                    if confirm_btn and await is_element_fully_loaded(confirm_btn):
-                                        if await safe_human_click(page, confirm_btn, self.personality):
-                                            confirmation_opened = False
-                                            unfollowed_count += 1
-                                            self._record_action("unfollow", f"handle:{handle}")
-                                            if getattr(self, "history_pool", None):
-                                                self.history_pool.remove_handle(account_key, handle)
-                                            self._print(f"  └─ 🧹 取关未回关博主 @{handle}（超过 {config.unfollow_threshold_days} 天未回关），成功释放 1 个关注配额")
-                                            await asyncio.sleep(random.uniform(2.5, 4.0))
-                            finally:
-                                if confirmation_opened:
-                                    # 异常闭环释放：若确认弹窗超时未消失，按取消或 Escape 安全释放遮罩
-                                    try:
-                                        cancel_btn = await page.query_selector('button[data-testid="confirmationSheetCancel"]')
-                                        if cancel_btn and hasattr(cancel_btn, "click"):
-                                            await cancel_btn.click()
-                                        else:
-                                            keyboard = getattr(page, "keyboard", None)
-                                            if keyboard:
-                                                await keyboard.press("Escape")
-                                    except Exception:
-                                        pass
-                    except CONTROL_EXCEPTION_TYPES:
-                        raise
-                    except Exception as cell_err:
-                        self.logger.debug("取关巡检单个 UserCell 异常: %s", cell_err)
+                    if is_following_back:
+                        self._print(f"  └─ 🤝 博主 @{clean_handle} 已经回关你，保留关注并移出取关候选池")
+                        if getattr(self, "history_pool", None):
+                            self.history_pool.remove_handle(account_key, clean_handle)
+                        if getattr(self, "authenticity_learner", None):
+                            self.authenticity_learner.record_feedback(clean_handle, followed_back=True)
                         continue
 
-                # 若已达到目标或者本屏没有新博主出现，提前停止下滚
-                if unfollowed_count >= max_unfollow or new_cells_in_page == 0:
-                    break
+                    # 3. 未回关：确认当前是否仍在关注中 (是否存在 unfollow 按钮)
+                    unfollow_btn = await sub_page.query_selector('button[data-testid$="-unfollow"]')
+                    if not unfollow_btn:
+                        btns = await sub_page.query_selector_all('button')
+                        for b in btns:
+                            label = (await b.get_attribute("aria-label") or "") + (await b.inner_text() or "")
+                            if any(w in label for w in ["Following", "正在关注", "フォロー中"]):
+                                unfollow_btn = b
+                                break
 
-                # 否则向下微滚加载下一批关注者
-                if scroll_page < max_scroll_pages - 1:
-                    await self._scroll_with_control(page, distance=random.randint(400, 600))
-                    await asyncio.sleep(random.uniform(1.5, 2.5))
+                    if not unfollow_btn:
+                        # 页面上无关注状态，说明此前已取关或被封，直接剔除
+                        if getattr(self, "history_pool", None):
+                            self.history_pool.remove_handle(account_key, clean_handle)
+                        continue
+
+                    # 4. 接入安全配额守卫准入校验
+                    if not await self._allow_action("unfollow", f"handle:{clean_handle}"):
+                        self._print(f"  └─ ⏸️ [安全守卫] 取关操作已达限额或处于熔断保护状态，跳过 @{clean_handle}")
+                        continue
+
+                    # 5. 执行安全拟人点击取关与二次弹窗确认
+                    if await safe_human_click(sub_page, unfollow_btn, self.personality, allow_dom_fallback=False):
+                        confirmation_opened = True
+                        await asyncio.sleep(random.uniform(0.8, 1.5))
+                        confirm_btn = None
+                        try:
+                            confirm_btn = await sub_page.wait_for_selector(
+                                'button[data-testid="confirmationSheetConfirm"]',
+                                timeout=3000
+                            )
+                        except Exception:
+                            confirm_btn = await sub_page.query_selector('button[data-testid="confirmationSheetConfirm"]')
+                        if confirm_btn and await is_element_fully_loaded(confirm_btn):
+                            if await safe_human_click(sub_page, confirm_btn, self.personality, allow_dom_fallback=False):
+                                confirmation_opened = False
+                                unfollowed_count += 1
+                                self._record_action("unfollow", f"handle:{clean_handle}")
+                                if getattr(self, "history_pool", None):
+                                    self.history_pool.remove_handle(account_key, clean_handle)
+                                if getattr(self, "authenticity_learner", None):
+                                    self.authenticity_learner.record_feedback(clean_handle, followed_back=False)
+                                self._print(f"  └─ 🧹 取关未回关博主 @{clean_handle}（超过 {config.unfollow_threshold_days} 天未回关），成功释放 1 个关注配额")
+                                await asyncio.sleep(random.uniform(2.5, 4.0))
+                except CONTROL_EXCEPTION_TYPES:
+                    raise
+                except Exception as cell_err:
+                    self.logger.debug("取关巡检单个博主 @%s 异常: %s", clean_handle, cell_err)
+                    continue
+                finally:
+                    if confirmation_opened and sub_page:
+                        try:
+                            cancel_btn = await sub_page.query_selector('button[data-testid="confirmationSheetCancel"]')
+                            if cancel_btn and hasattr(cancel_btn, "click"):
+                                await cancel_btn.click()
+                            else:
+                                keyboard = getattr(sub_page, "keyboard", None)
+                                if keyboard:
+                                    await keyboard.press("Escape")
+                        except Exception:
+                            pass
+                    if sub_page is not None:
+                        try:
+                            await sub_page.close()
+                        except Exception:
+                            pass
 
             self._cleaned_unreciprocated_today = True
             if unfollowed_count > 0:
                 self._print(f"🧹 [比例维护] 本次巡检完成，共优雅释放 {unfollowed_count} 位未回关名额，账号权重更健康！")
             else:
-                self._print("🧹 [比例维护] 本次巡检完成，当前视口博主均已回关或已释放。")
+                self._print("🧹 [比例维护] 本次巡检完成，目标博主均已回关或已释放。")
         except CONTROL_EXCEPTION_TYPES:
             raise
         except Exception as e:
@@ -5050,19 +6186,79 @@ class XAutomationEngine:
 
         return unfollowed_count
 
+    @staticmethod
+    def _build_clean_search_query(keyword: str, include_operators: bool = True) -> str:
+        clean_kw = (keyword or "").strip()
+        if not clean_kw:
+            return ""
+        if include_operators and "filter:" not in clean_kw.lower():
+            clean_kw = f"{clean_kw} -filter:retweets -filter:replies"
+        return clean_kw
+
     async def navigate_to_keyword_search(self, page: Any, keyword: str) -> None:
 
         clean_keyword = keyword.strip() if keyword else ""
         if not clean_keyword:
             self._print("🏠 [拓客目标: X 首页推荐流] 未指定检索关键词，进入首页 (为你推荐) 展开全真拟人拓客...")
-            target_search_url = "https://x.com/home"
-        else:
-            self._print(f"🔍 准备搜索关键词: '{clean_keyword}'")
-            kw_encoded = quote(clean_keyword, safe='')
-            target_search_url = f"https://x.com/search?q={kw_encoded}&f=live"
+            try:
+                await page.goto("https://x.com/home", wait_until="load", timeout=25000)
+                ready = False
+                for selector in ['input[data-testid="SearchBox_Search_Input"]', 'article', 'div[data-testid="primaryColumn"]']:
+                    try:
+                        await page.wait_for_selector(selector, state="visible", timeout=8000)
+                        ready = True
+                        break
+                    except Exception:
+                        continue
+                if not ready:
+                    await asyncio.sleep(3.0)
+                await asyncio.sleep(random.uniform(2.5, 4.5))
+                self._print("✅ 首页加载成功，已切入【为你推荐】推文流！")
+            except NotLoggedInError:
+                raise
+            except Exception as e:
+                self._print(f"⚠️ 页面跳转/渲染等待过程捕获到异常: {e}")
+            return
+
+        use_live = random.random() < 0.75
+        include_ops = random.random() < 0.50
+        search_query = self._build_clean_search_query(clean_keyword, include_operators=include_ops)
+        tab_desc = "Latest(最新)" if use_live else "Top(综合)"
+        self._print(f"🔍 准备搜索关键词 [{tab_desc}]: '{search_query}'")
+        kw_encoded = quote(search_query, safe='')
+        target_search_url = (
+            f"https://x.com/search?q={kw_encoded}&f=live"
+            if use_live
+            else f"https://x.com/search?q={kw_encoded}&src=typed_query"
+        )
 
         try:
-            await page.goto(target_search_url, wait_until="load", timeout=25000)
+            typed_via_box = False
+            curr_url = str(getattr(page, "url", "") or "").lower()
+            if self._is_x_page_url(curr_url) and hasattr(page, "query_selector") and hasattr(page, "keyboard"):
+                try:
+                    search_box = await page.query_selector('input[data-testid="SearchBox_Search_Input"]')
+                    if search_box and await is_element_fully_loaded(search_box) and (not hasattr(search_box, "is_visible") or await search_box.is_visible()):
+                        if await safe_human_click(page, search_box, self.personality, allow_dom_fallback=False):
+                            await page.keyboard.press("Control+A")
+                            await page.keyboard.press("Backspace")
+                            await human_type_text(page, search_box, search_query, enable_typo=False)
+                            await page.keyboard.press("Enter")
+                            await asyncio.sleep(random.uniform(2.2, 3.5))
+                            if use_live:
+                                latest_tab = await page.query_selector(
+                                    'a[role="tab"][href*="f=live"], div[role="tab"]:has-text("Latest"), a[role="tab"]:has-text("最新")'
+                                )
+                                if latest_tab and await is_element_fully_loaded(latest_tab):
+                                    await safe_human_click(page, latest_tab, self.personality, allow_dom_fallback=False)
+                                    await asyncio.sleep(random.uniform(1.6, 2.8))
+                            typed_via_box = True
+                            self._print(f"⌨️ [拟人框内检索] 已通过搜索框自然输入并切入 {tab_desc} 流")
+                except Exception:
+                    typed_via_box = False
+
+            if not typed_via_box:
+                await page.goto(target_search_url, wait_until="load", timeout=25000)
 
             self._print("⏳ 正在等待 X 平台网页 DOM 渲染与画面绘制...")
             ready = False
@@ -5082,16 +6278,13 @@ class XAutomationEngine:
             self._print(f"✅ 网页完全加载渲染完毕，真人视觉反应延迟: {reaction_time:.2f} 秒")
             await asyncio.sleep(reaction_time)
 
-            if clean_keyword and "/explore" in page.url.lower():
+            if "/explore" in str(getattr(page, "url", "")).lower():
                 self._print("⚠️ 页面被强制重定向至 /explore，这通常代表当前浏览器未登录账号！")
                 is_logged = await self._check_login_status(page)
                 if not is_logged:
                     raise NotLoggedInError(self.tag)
-            elif not clean_keyword:
-                self._print("✅ 首页加载成功，已切入【为你推荐】推文流！")
             else:
-                self._print("✅ 检索页面跳转成功，已切入最新推文流！")
-                # 🛡️ 立即检测搜索主信息流是否出现【出错了/重试】卡片并即刻自愈
+                self._print(f"✅ 检索页面就绪，已切入 {tab_desc} 推文流！")
                 await self._check_and_handle_retry(page, current_keyword=clean_keyword)
             self._last_search_refresh_time = time.monotonic()
 
@@ -5123,11 +6316,11 @@ class XAutomationEngine:
                 )
                 if new_posts_pill and await new_posts_pill.is_visible():
                     try:
-                        await new_posts_pill.click()
-                        await asyncio.sleep(random.uniform(1.5, 2.5))
-                        self._last_search_refresh_time = time.monotonic()
-                        self._print("✨ [推荐流刷新] 已点击首页【最新推文】浮动提示，已置顶最新内容！")
-                        return True
+                        if await safe_human_click(page, new_posts_pill, self.personality):
+                            await asyncio.sleep(random.uniform(1.5, 2.5))
+                            self._last_search_refresh_time = time.monotonic()
+                            self._print("✨ [推荐流刷新] 已点击首页【最新推文】浮动提示，已置顶最新内容！")
+                            return True
                     except Exception:
                         pass
 
@@ -5164,16 +6357,17 @@ class XAutomationEngine:
             )
             if new_posts_pill and await new_posts_pill.is_visible():
                 try:
-                    await new_posts_pill.click()
-                    await asyncio.sleep(random.uniform(1.5, 2.5))
-                    self._last_search_refresh_time = time.monotonic()
-                    self._print("✨ [最新流刷新] 已点击网页【最新推文】浮动提示，已瞬间切入最新鲜发布的内容流！")
-                    return True
+                    if await safe_human_click(page, new_posts_pill, self.personality):
+                        await asyncio.sleep(random.uniform(1.5, 2.5))
+                        self._last_search_refresh_time = time.monotonic()
+                        self._print("✨ [最新流刷新] 已点击网页【最新推文】浮动提示，已瞬间切入最新鲜发布的内容流！")
+                        return True
                 except Exception:
                     pass
 
             # 2. 若未出现浮动胶囊或已向下滚动较深，通过平滑滚顶并直接重新导航检索 Live 链接置顶刷新
-            kw_encoded = quote(clean_keyword, safe='')
+            search_query = self._build_clean_search_query(clean_keyword)
+            kw_encoded = quote(search_query, safe='')
             target_search_url = f"https://x.com/search?q={kw_encoded}&f=live"
 
             try:
@@ -5217,7 +6411,7 @@ class XAutomationEngine:
                     label = (await bookmark_btn.get_attribute("aria-label") or "").lower()
                 if "remove" in label or "削除" in label or "移除" in label:
                     return False
-                if await safe_human_click(page, bookmark_btn, self.personality):
+                if await safe_human_click(page, bookmark_btn, self.personality, allow_dom_fallback=False):
                     self._record_action("bookmark", key)
                     self._print("  └─ 🔖 [高权重社交] 成功将目标推文加入书签（Bookmark）！")
                     await asyncio.sleep(random.uniform(1.5, 3.0))
@@ -5241,10 +6435,10 @@ class XAutomationEngine:
                     label = (await retweet_btn.get_attribute("aria-label") or "").lower()
                 if "undo" in label or "取り消す" in label or "撤销" in label:
                     return False
-                if await safe_human_click(page, retweet_btn, self.personality):
+                if await safe_human_click(page, retweet_btn, self.personality, allow_dom_fallback=False):
                     await asyncio.sleep(random.uniform(1.0, 2.0))
                     confirm_retweet = await page.query_selector('div[data-testid="retweetConfirm"]')
-                    if confirm_retweet and await safe_human_click(page, confirm_retweet, self.personality):
+                    if confirm_retweet and await safe_human_click(page, confirm_retweet, self.personality, allow_dom_fallback=False):
                         self._record_action("retweet", key)
                         self._print("  └─ 🔁 [偶发转推] 成功转推（Retweet）了该推文！")
                         await asyncio.sleep(random.uniform(2.0, 4.0))
@@ -5290,6 +6484,14 @@ class XAutomationEngine:
                 custom_temp,
             )
 
+            if not reply_text or not reply_text.strip():
+                self._consecutive_ai_failures += 1
+                self._print(f"  └─ ⏩ [AI 评论跳过] 未生成有效自然回复 ({self._consecutive_ai_failures}/3)，跳过评论以防模板灌水")
+                if self._consecutive_ai_failures >= 3:
+                    self._ai_circuit_broken = True
+                    self._print("  └─ 🚨 [熔断触发] AI 接口连续 3 次未返回有效回复，暂停本批次评论")
+                return False
+
             # 成功重置连续失败计数
             self._consecutive_ai_failures = 0
 
@@ -5309,7 +6511,7 @@ class XAutomationEngine:
             except Exception:
                 pass
 
-            if await safe_human_click(page, reply_btn, self.personality):
+            if await safe_human_click(page, reply_btn, self.personality, allow_dom_fallback=False):
                 # 确认模态弹窗是否真正唤起 (防止无响应时误标 modal_opened)
                 modal = None
                 try:
@@ -5343,7 +6545,7 @@ class XAutomationEngine:
                     if not send_btn:
                         send_btn = await page.query_selector('div[role="dialog"] button[data-testid="tweetButton"]')
 
-                    if send_btn and await safe_human_click(page, send_btn, self.personality):
+                    if send_btn and await safe_human_click(page, send_btn, self.personality, allow_dom_fallback=False):
                         self._record_action("reply", key)
                         self._print("  └─ 💬 [ChatGPT 拟人回复] 评论发送成功！")
                         modal_opened = False
@@ -5394,33 +6596,80 @@ class XAutomationEngine:
         return False
 
 
-    async def _like_and_engage_post(self, page: Any, article: Any, config: AutomationConfig) -> int:
-        """多维度拟人社交行为组合执行器（带热度感知动态评论过滤）"""
+    @staticmethod
+    async def _parse_article_engagement(article: Any) -> dict[str, int]:
+        """从推文互动按钮真实统计点赞/转推/回复数，替代不准确的全文数字正则"""
+        counts = {"likes": 0, "retweets": 0, "replies": 0, "total": 0}
+        if not article or not hasattr(article, "query_selector"):
+            return counts
+        metric_selectors = (
+            ("likes", 'button[data-testid="like"], button[data-testid="unlike"]'),
+            ("retweets", 'button[data-testid="retweet"], button[data-testid="unretweet"]'),
+            ("replies", 'button[data-testid="reply"]'),
+        )
+        for field_key, sel in metric_selectors:
+            try:
+                btn = await article.query_selector(sel)
+                if not btn:
+                    continue
+                raw_val = ""
+                if hasattr(btn, "inner_text"):
+                    raw_val = (await btn.inner_text() or "").strip()
+                if not raw_val and hasattr(btn, "get_attribute"):
+                    raw_val = (await btn.get_attribute("aria-label") or "").strip()
+                m = re.search(r"(\d+(?:\.\d+)?)\s*([KMkm万]?)", raw_val)
+                if m:
+                    num = float(m.group(1))
+                    unit = (m.group(2) or "").lower()
+                    if unit == "k":
+                        num *= 1000
+                    elif unit == "m":
+                        num *= 1_000_000
+                    elif unit == "万":
+                        num *= 10_000
+                    counts[field_key] = max(0, int(num))
+            except Exception:
+                continue
+        counts["total"] = counts["likes"] + counts["retweets"] + counts["replies"]
+        return counts
+
+    async def _like_and_engage_post(
+        self,
+        page: Any,
+        article: Any,
+        config: AutomationConfig,
+        *,
+        already_liked: bool = False,
+    ) -> int:
+        """多维度拟人社交行为组合执行器（带真实互动量感知与并发评论过滤）"""
         likes_added = 0
         target_key = await self._article_target_key(article)
-        first_like_btn = await article.query_selector('button[data-testid="like"]')
-        if first_like_btn and await self._allow_action("like", target_key) and await safe_human_click(page, first_like_btn, self.personality):
-            self._record_action("like", target_key)
-            self._print("  └─ 👍 成功点赞了目标推文")
-            likes_added += 1
-            await asyncio.sleep(random.uniform(1.5, 3.0))
+        if not already_liked:
+            first_like_btn = await article.query_selector('button[data-testid="like"]')
+            if first_like_btn and await self._allow_action("like", target_key) and await safe_human_click(page, first_like_btn, self.personality, allow_dom_fallback=False):
+                self._record_action("like", target_key)
+                self._print("  └─ 👍 成功点赞了目标推文")
+                likes_added += 1
+                await asyncio.sleep(random.uniform(1.5, 3.0))
 
-        if random.random() < config.bookmark_ratio:
+        if getattr(config, "allow_bookmark", False) and random.random() < config.bookmark_ratio:
             await self._add_bookmark(page, article, target_key)
 
-        if random.random() < config.retweet_ratio:
+        if getattr(config, "allow_retweet", False) and random.random() < config.retweet_ratio:
             await self._do_retweet(page, article, target_key)
 
-        # 🛡️ 极致细节：热度感知评论——解析互动量，避免在 0 赞 0 转推的死寂推文下留言
-        if config.ai_reply_ratio > 0.0 and random.random() < config.ai_reply_ratio:
+        # 🛡️ 真实互动量感知评论：提取点赞/转推/回复按钮上的真实计数
+        if getattr(config, "allow_reply", False) and config.ai_reply_ratio > 0.0 and random.random() < config.ai_reply_ratio:
             try:
-                article_inner = await article.inner_text()
-                has_engagement = bool(re.search(r'[\d\.]+\s*[KMkm万]?', article_inner))
-                if has_engagement or random.random() < 0.30:  # 70% 要求有互动，30% 允许冷门推文
+                eng = await self._parse_article_engagement(article)
+                max_eng = int(getattr(config, "max_engagement_threshold", 0) or 0)
+                if max_eng > 0 and eng["total"] > max_eng:
+                    self._print(f"  └─ ⏩ [热度过高跳过] 推文总互动 {eng['total']} > 门槛 {max_eng}，跳过评论以免淹没")
+                elif eng["total"] > 0 or random.random() < 0.30:
                     if await self._do_ai_comment_reply(page, article, target_key):
                         self._comments_total += 1
                 else:
-                    self._print("  └─ ⏩ [热度感知] 推文属于零互动冷门帖子，跳过评论仅点赞/关注")
+                    self._print("  └─ ⏩ [热度感知] 推文当前无明显互动，跳过评论仅保留轻互动")
             except CONTROL_EXCEPTION_TYPES:
                 raise
             except Exception:
@@ -5481,7 +6730,7 @@ class XAutomationEngine:
                             if hasattr(like_btn, "get_attribute"):
                                 btn_label = await like_btn.get_attribute("aria-label") or ""
                             if "Liked" not in btn_label and "已赞" not in btn_label and "いいね済" not in btn_label:
-                                if await safe_human_click(page, like_btn, self.personality):
+                                if await safe_human_click(page, like_btn, self.personality, allow_dom_fallback=False):
                                     self._record_action("like", target_key)
                                     self._print("  └─ 随机点赞了推荐页一条推文（模拟真人闲逛）")
                                     likes_added += 1
@@ -5597,17 +6846,7 @@ class XAutomationEngine:
                 self._print(f"Profile @{handle}: no action button inside a validated header; skipping follow.")
             profile_target = f"handle:{handle.lower()}"
             if follow_btn and await self._allow_action("follow", profile_target):
-                clicked_ok = await safe_human_click(page, follow_btn, self.personality)
-                if not clicked_ok and hasattr(follow_btn, "click"):
-                    try:
-                        await follow_btn.click(timeout=2500, force=True)
-                        clicked_ok = True
-                    except Exception:
-                        try:
-                            await follow_btn.evaluate("el => el.click()")
-                            clicked_ok = True
-                        except Exception:
-                            pass
+                clicked_ok = await safe_human_click(page, follow_btn, self.personality, allow_dom_fallback=False)
                 if clicked_ok:
                     follow_ok, follow_reason = await self._verify_follow_success(page)
                     if follow_ok:
@@ -5633,7 +6872,7 @@ class XAutomationEngine:
                             self._print(f"  └─ 👍 [主页点赞] 在 @{handle} 主页点赞第 {likes} 条推文")
                             await asyncio.sleep(random.uniform(3.0, 5.0))
 
-            if followed and bool(getattr(self._active_config, "allow_dm", True)):
+            if followed and bool(getattr(self._active_config, "allow_dm", False)):
                 await self._send_ai_dm_icebreaker(
                     page,
                     handle,
@@ -5658,7 +6897,7 @@ class XAutomationEngine:
 
         return followed, likes
 
-    async def _interact_on_profile_page_simple(self, page: Any, handle: str) -> tuple[bool, int]:
+    async def _interact_on_profile_page_simple(self, page: Any, handle: str, already_liked_on_feed: bool = False) -> tuple[bool, int]:
         newly_followed = False
         already_following = False
         likes = 0
@@ -5735,6 +6974,8 @@ class XAutomationEngine:
                     )
                     if is_p_bad:
                         self._print(f"  └─ ⏩ 跳过博主 @{handle}: {p_bad_reason}")
+                        if getattr(self, "history_pool", None):
+                            self.history_pool.mark_visited(self.tag, handle.lower())
                         return False, 0
                 except Exception as filter_err:
                     self.logger.debug("主页身份特征研判异常: %s", filter_err)
@@ -5781,15 +7022,28 @@ class XAutomationEngine:
             if getattr(self._active_config, "authenticity_learning_enabled", False):
                 try:
                     from agent.authenticity_learner import AuthenticityLearner
+                    real_following = cached_u.get("friends_count", -1)
+                    if (not isinstance(real_following, int) or real_following < 0) and profile_header:
+                        try:
+                            following_link = await profile_header.query_selector('a[href$="/following"]')
+                            if following_link:
+                                real_following = self._parse_followers_from_text(await following_link.inner_text())
+                        except Exception:
+                            pass
+                    if not isinstance(real_following, int) or real_following < 0:
+                        real_following = f_count if ("f_count" in locals() and f_count > 0) else 100
+
                     is_auth, a_score, a_reason, extracted_feats = AuthenticityLearner.evaluate_profile_authenticity(
                         handle=handle,
                         bio=bio_text,
                         tweets=recent_tweets,
                         follower_count=f_count if "f_count" in locals() and f_count != -1 else 100,
-                        following_count=100
+                        following_count=real_following,
                     )
                     if not is_auth:
                         self._print(f"  └─ ⏩ [真人度学习拦截] 博主 @{handle} 未通过生活质感筛选: {a_reason}")
+                        if getattr(self, "history_pool", None):
+                            self.history_pool.mark_visited(self.tag, handle.lower())
                         return False, 0
                     else:
                         self._print(f"  └─ 🧠 [真人度认证通过] @{handle} 评分 {a_score}分: {a_reason}")
@@ -5820,7 +7074,7 @@ class XAutomationEngine:
                     break
 
             if already_following:
-                if bool(getattr(self._active_config, "allow_dm", True)):
+                if bool(getattr(self._active_config, "allow_dm", False)):
                     target_key = f"handle:{handle.lower()}"
                     if await self._allow_action("dm", target_key):
                         await self._send_ai_dm_icebreaker(
@@ -5852,7 +7106,10 @@ class XAutomationEngine:
 
             # 动态行为熵：打破机械双赞，严格遵循“关注必点赞”
             entropy_roll = random.random()
-            if entropy_roll < 0.65:
+            if already_liked_on_feed:
+                target_likes = 1
+                inspect_comments = False
+            elif entropy_roll < 0.65:
                 target_likes = 1
                 inspect_comments = False
             elif entropy_roll < 0.95:
@@ -5862,13 +7119,22 @@ class XAutomationEngine:
                 target_likes = 1
                 inspect_comments = True
 
-            if articles:
-                for idx, art in enumerate(articles[:4]):
+            profile_replied = False
+            async def _scan_and_like_articles(cand_articles: list[Any]) -> None:
+                nonlocal likes, profile_replied
+                for art in cand_articles:
                     if likes >= target_likes:
                         break
-                    # 跳过广告/推广推文
                     if await self._is_promoted_tweet(art):
                         continue
+                    try:
+                        social_ctx = await art.query_selector('span[data-testid="socialContext"]')
+                        if social_ctx:
+                            ctx_txt = (await social_ctx.inner_text() or "").lower()
+                            if any(k in ctx_txt for k in ["reposted", "retweeted", "转推", "リポスト"]):
+                                continue
+                    except Exception:
+                        pass
                     try:
                         like_btn = await art.query_selector('button[data-testid="like"]')
                         if not like_btn:
@@ -5878,10 +7144,23 @@ class XAutomationEngine:
                             test_id = await like_btn.get_attribute("data-testid") or ""
                             if test_id != "unlike" and not any(k in btn_label for k in ["Liked", "已赞", "いいね済", "取り消す", "Undo"]):
                                 target_key = await self._article_target_key(art, handle)
-                                if await self._allow_action("like", target_key) and await safe_human_click(page, like_btn, self.personality):
+                                if await self._allow_action("like", target_key) and await safe_human_click(page, like_btn, self.personality, allow_dom_fallback=False):
                                     self._record_action("like", target_key)
                                     likes += 1
                                     self._print(f"  └─ 👍 [先赞后粉 #{likes}/{target_likes}] 成功点赞了 @{handle} 的最新推文 (通知已触发)")
+                                    if (
+                                        not profile_replied
+                                        and self._active_config
+                                        and getattr(self._active_config, "allow_reply", False)
+                                        and float(getattr(self._active_config, "ai_reply_ratio", 0.0) or 0.0) > 0.0
+                                        and random.random() < float(self._active_config.ai_reply_ratio)
+                                    ):
+                                        eng = await self._parse_article_engagement(art)
+                                        max_eng = int(getattr(self._active_config, "max_engagement_threshold", 0) or 0)
+                                        if max_eng <= 0 or eng["total"] <= max_eng:
+                                            if await self._do_ai_comment_reply(page, art, target_key):
+                                                self._comments_total += 1
+                                                profile_replied = True
                                     if inspect_comments:
                                         self._print(f"  └─ 👁️ 视线驻留查看推文详情与评论 1.8 秒...")
                                         await asyncio.sleep(random.uniform(1.6, 2.4))
@@ -5893,6 +7172,16 @@ class XAutomationEngine:
                     except Exception as err:
                         self.logger.debug("主页推文元素点赞异常: %s", err)
                         continue
+
+            if articles:
+                await _scan_and_like_articles(articles[:6])
+                if likes == 0 and can_try_like:
+                    # 前几条多为转推时顺延再滑一次，尽量找到 1 条原创贴点赞；即便未找到也绝不跳过已达标博主
+                    await self._scroll_with_control(page, distance=550)
+                    await asyncio.sleep(random.uniform(0.9, 1.4))
+                    more_articles = await page.query_selector_all("article")
+                    if more_articles and len(more_articles) > 6:
+                        await _scan_and_like_articles(more_articles[6:14])
             else:
                 self._print(f"  └─ ℹ️ 博主 @{handle} 暂无公开推文（潜水读者号），保持关注意向")
 
@@ -5901,16 +7190,13 @@ class XAutomationEngine:
                 between_dwell = random.uniform(1.2, 2.8)
                 await self._sleep_with_control(between_dwell)
 
-            # 点赞推文后页面已向下滚动，强制多源瞬时回顶确保主页头部与关注按钮 100% 进入可视视口且不被吸顶栏遮挡
+            # 点赞推文后通过平滑离散上滚回顶，避免 0ms瞬时 scrollTo 被风控记录
             if articles:
                 try:
-                    await page.evaluate("""() => {
-                        window.scrollTo({top: 0, behavior: 'instant'});
-                        if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
-                        if (document.documentElement) document.documentElement.scrollTop = 0;
-                        if (document.body) document.body.scrollTop = 0;
-                    }""")
-                    await asyncio.sleep(0.8)
+                    await self._scroll_with_control(page, distance=-random.randint(420, 620))
+                    await asyncio.sleep(random.uniform(0.5, 0.9))
+                except CONTROL_EXCEPTION_TYPES:
+                    raise
                 except Exception:
                     pass
 
@@ -5938,35 +7224,39 @@ class XAutomationEngine:
             if follow_btn and await self._allow_action("follow", profile_target):
                 clicked_ok = False
                 try:
-                    clicked_ok = await safe_human_click(page, follow_btn, self.personality)
+                    clicked_ok = await safe_human_click(page, follow_btn, self.personality, allow_dom_fallback=False)
                 except Exception:
                     clicked_ok = False
-
-                if not clicked_ok and hasattr(follow_btn, "click"):
-                    try:
-                        # 穿透点击 A：Playwright force=True 强制派发（免疫吸顶栏/遮挡物）
-                        await follow_btn.click(timeout=2500, force=True)
-                        clicked_ok = True
-                    except Exception:
-                        try:
-                            # 穿透点击 B：底层 DOM 直接派发 click 事件（100% 成功）
-                            await follow_btn.evaluate("el => el.click()")
-                            clicked_ok = True
-                        except Exception as dom_err:
-                            self.logger.debug("关注按钮 DOM 穿透点击异常: %s", dom_err)
 
                 if clicked_ok:
                     follow_ok, follow_reason = await self._verify_follow_success(page, container=target_scope)
                     if follow_ok:
+                        await self._handle_follow_verification_outcome(page, handle, True, follow_reason)
                         self._record_action("follow", profile_target)
-                        if likes > 0:
+                        is_mutual = bool(self.user_cache.get(handle.lower(), {}).get("followed_by"))
+                        if is_mutual:
+                            self._print(f"  └─ 🤝 [双向回关] 对方已关注本号，成功回粉 -> @{handle}")
+                        elif likes > 0:
                             self._print(f"  └─ ➕ [点赞后关注] 状态核验已生效 -> @{handle}")
                         else:
                             self._print(f"  └─ ➕ [主页关注] 状态核验已生效 -> @{handle}")
                         newly_followed = True
                         if getattr(self, "history_pool", None):
                             self.history_pool.mark_visited(self.tag, handle.lower())
-                        if bool(getattr(self._active_config, "allow_dm", True)):
+
+                        if getattr(self._active_config, "authenticity_learning_enabled", False):
+                            try:
+                                from agent.authenticity_learner import AuthenticityLearner
+                                AuthenticityLearner.record_interacted_candidate(
+                                    profile_tag=self.tag,
+                                    target_handle=handle,
+                                    action_type="follow",
+                                    features=getattr(self, "_current_profile_features", []) or [],
+                                )
+                            except Exception:
+                                pass
+
+                        if bool(getattr(self._active_config, "allow_dm", False)):
                             await self._send_ai_dm_icebreaker(
                                 page,
                                 handle,
@@ -5976,12 +7266,11 @@ class XAutomationEngine:
                             )
                     else:
                         self._print(f"  └─ ⚠️ [动作反查预警] 关注 @{handle} 后未确认变更为已关注: {follow_reason}")
-                        if "RATE_LIMITED" in follow_reason:
-                            await self._trigger_follow_limit_circuit_break(page, follow_reason)
+                        await self._handle_follow_verification_outcome(page, handle, False, follow_reason)
             elif not follow_btn:
                 self._print(f"  └─ ℹ️ 主页未捕获到待关注按钮（可能已处于关注中或锁推），跳过")
 
-                # 优先尊重用户配置的频控延时区间
+            if newly_followed or likes > 0:
                 min_d = float(getattr(self._active_config, "action_min_delay", 0.0) or 0.0)
                 max_d = float(getattr(self._active_config, "action_max_delay", 0.0) or 0.0)
                 if min_d > 0 and max_d >= min_d:
@@ -5993,13 +7282,6 @@ class XAutomationEngine:
             raise
         except Exception as e:
             self._print(f"  └─ ⚠️ 主页互动轻微异常: {e}")
-
-        if newly_followed:
-            try:
-                if hasattr(page, "evaluate"):
-                    await page.evaluate("() => window.scrollTo(0, 0)")
-            except Exception:
-                pass
 
         return newly_followed, likes
 
@@ -6381,30 +7663,24 @@ class XAutomationEngine:
                 self._print(f"  └─ ⏩ [云端去重] 同好 @{cand_handle} 已被认领: {claim_reason}")
                 continue
 
-            self._print(f"  └─ 🎯 [顺藤建联 ({cand_idx + 1}/{n_candidates})] 尝试前往同好 @{cand_handle} 主页...")
-            click_ok = False
+            self._print(f"  └─ 🎯 [顺藤建联 ({cand_idx + 1}/{n_candidates})] 子标签页前往同好 @{cand_handle} 主页...")
+            sub_page = None
+            newly_followed = False
+            l_cnt = 0
             try:
-                active_link = await page.query_selector(f'a[href="/{cand_handle}"][role="link"], a[href^="/{cand_handle}?"][role="link"], a[href="/{cand_handle}"]')
-                if not active_link and cand_link:
-                    active_link = cand_link
-                if active_link and await is_element_fully_loaded(active_link):
-                    click_ok = await safe_human_click(page, active_link, self.personality)
-            except Exception:
-                click_ok = False
+                sub_page = await page.context.new_page()
+                await self._prepare_sub_page(sub_page, config)
+                await self._safe_goto(sub_page, f"https://x.com/{cand_handle}", referer=target_list_url, timeout=15000)
+                await asyncio.sleep(random.uniform(2.0, 3.5))
+                newly_followed, l_cnt = await self._interact_on_profile_page_simple(sub_page, cand_handle)
+            finally:
+                if sub_page is not None:
+                    try:
+                        await sub_page.close()
+                    except Exception:
+                        pass
+                await self._ensure_page_focus_emulation(page)
 
-            if not click_ok:
-                try:
-                    await self._safe_goto(page, f"https://x.com/{cand_handle}", referer=target_list_url, timeout=15000)
-                    click_ok = True
-                except Exception:
-                    pass
-
-            if not click_ok:
-                self._print(f"  └─ ⚠️ 无法进入同好 @{cand_handle} 主页，排查下一位...")
-                continue
-
-            await asyncio.sleep(random.uniform(2.5, 3.8))
-            newly_followed, l_cnt = await self._interact_on_profile_page_simple(page, cand_handle)
             likes_count += l_cnt
 
             if newly_followed:
@@ -6417,19 +7693,13 @@ class XAutomationEngine:
 
                 self._report_progress(
                     processed_count=current_total_exec + exec_count,
-                    likes=self._comments_total,
-                    follows=current_total_exec + exec_count,
+                    likes=likes_count,
+                    follows=follows_count,
+                    comments=self._comments_total,
                 )
-
-            # 7. 原生后退返回博主关注列表 (history.back)
-            if newly_followed:
-                self._print(f"  └─ 🔙 [原路后退] 完成 @{cand_handle} 建联，无损后退返回 @{start_handle} 列表...")
+                self._print(f"  └─ ✅ [顺藤建联成功] 完成 @{cand_handle} 建联，主页面完美留存 @{start_handle} 关系网...")
             else:
-                self._print(f"  └─ 🔙 [原路后退] 跳过 @{cand_handle}，无损后退返回 @{start_handle} 列表...")
-            back_ok = await self._safe_go_back(page)
-            if not back_ok or f"/{start_handle.lower()}/{source_subpath}" not in str(getattr(page, "url", "")).lower():
-                await self._navigate_to_profile_network_list(page, start_handle, source=source)
-            await asyncio.sleep(random.uniform(1.5, 2.5))
+                self._print(f"  └─ ℹ️ [顺藤跳过] 结束 @{cand_handle} 互动，主页面完美留存 @{start_handle} 关系网...")
 
             # 8. 列表页拟人停顿浏览（根据是否产生写操作进行差异化微歇）
             if exec_count < remaining_batch_budget and (self._seed_harvest_counts.get(start_handle.lower(), 0)) < harvest_cap:
@@ -6977,12 +8247,12 @@ class XAutomationEngine:
         self._ai_circuit_broken = False
         self._consecutive_ai_failures = 0
 
-        # 会话级去重集合：跨批次保留已处理博主，杜绝重复扫描 (设置安全容量上限，防止长程多开运行内存泄漏)
-        if len(self._session_processed_handles) > 10000:
-            self._session_processed_handles = set(list(self._session_processed_handles)[-5000:])
+        # 会话级去重集合：跨批次保留已处理博主，使用 FIFO 上限防长期挂机内存泄漏
         if hasattr(self, "_scout_rejected_handles") and len(self._scout_rejected_handles) > 10000:
-            self._scout_rejected_handles = set(list(self._scout_rejected_handles)[-5000:])
+            self._scout_rejected_handles.clear()
         processed_handles = self._session_processed_handles
+        batch_age_hours = 6.0
+        stale_age_skips = 0
 
         max_scan_rounds = 75 if getattr(config, "graphql_scout_filter_enabled", True) else 25
         for round_idx in range(max_scan_rounds):
@@ -7008,29 +8278,6 @@ class XAutomationEngine:
                         consecutive_search_refreshes = 0
                     await asyncio.sleep(random.uniform(2.0, 3.5))
                     continue
-
-            # 🛋️ 自然摸鱼与行为噪声注入 (深滚保护：批次深搜途中严禁频繁跳首页重置时间线，最多偶发 1 次且需在达成 3 人后)
-            should_roam = False
-            if (
-                getattr(config, "natural_roaming_enabled", True)
-                and not has_roamed_in_batch
-                and exec_count >= 3
-                and random.random() < 0.08
-            ):
-                should_roam = True
-
-            if should_roam:
-                has_roamed_in_batch = True
-                roaming_likes = await self._execute_natural_roaming(page, config)
-                likes_count += roaming_likes
-                self._report_progress(
-                    processed_count=current_total_exec + exec_count,
-                    likes=current_total_likes + likes_count,
-                    follows=current_total_follows + follows_count,
-                    comments=self._comments_total,
-                    scanned_posts=current_total_views + views_count,
-                )
-                continue
 
             consecutive_follows = await self._execute_follow_burst_protection(consecutive_follows, config)
 
@@ -7095,12 +8342,58 @@ class XAutomationEngine:
             )
             target_found_in_round = False
 
+            if len(articles) > 1 and self._scout_candidates:
+                try:
+                    scored_articles: list[tuple[float, int, Any]] = []
+                    for orig_idx, art_item in enumerate(articles):
+                        pri_score = 50.0
+                        if hasattr(art_item, "query_selector"):
+                            u_link = await art_item.query_selector('div[data-testid="User-Name"] a[href^="/"]')
+                            if u_link and hasattr(u_link, "get_attribute"):
+                                href_val = await u_link.get_attribute("href") or ""
+                                h_low = href_val.strip("/").split("/")[0].split("?")[0].lower()
+                                if h_low in self._scout_candidates:
+                                    pri_score = self._score_scout_candidate(self._scout_candidates[h_low])
+                                elif h_low in self._scout_rejected_handles:
+                                    pri_score = -10.0
+                        scored_articles.append((pri_score, orig_idx, art_item))
+                    scored_articles.sort(key=lambda pair: (-pair[0], pair[1]))
+                    articles = [pair[2] for pair in scored_articles]
+                except Exception:
+                    pass
+
             for article in articles:
                 if not await is_element_fully_loaded(article):
                     continue
 
                 if await self._is_promoted_tweet(article):
                     continue
+
+                # 1. 新鲜度自适应过滤：默认聚焦 6 小时内鲜活推文，连续过旧且零产出时自动放宽至 24 小时
+                try:
+                    time_el = await article.query_selector("time[datetime]")
+                    if time_el:
+                        dt_str = await time_el.get_attribute("datetime") or ""
+                        if dt_str:
+                            post_dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
+                            age_hours = (datetime.now(timezone.utc) - post_dt).total_seconds() / 3600.0
+                            if age_hours > batch_age_hours:
+                                stale_age_skips += 1
+                                if stale_age_skips >= 8 and exec_count == 0 and batch_age_hours < 24.0:
+                                    batch_age_hours = 24.0
+                                    self._print("🕰️ [新鲜度自适应] 近期 6 小时内新推文较少，自动放宽至 24 小时活跃窗以保证触达吞吐")
+                                else:
+                                    continue
+                except Exception:
+                    pass
+
+                # 1.5 可见卡片总互动门槛预检 (防止高热爆帖被淹没)
+                max_eng_cfg = int(getattr(config, "max_engagement_threshold", 0) or 0)
+                if max_eng_cfg > 0:
+                    art_eng = await self._parse_article_engagement(article)
+                    if art_eng["total"] > max_eng_cfg:
+                        self._print(f"⏩ [互动热度拦截] 推文总互动 ({art_eng['total']}) 超出上限 ({max_eng_cfg})，跳过")
+                        continue
 
                 article_text = await article.inner_text()
                 is_bad_post, post_reason = AccountFilterGuard.is_spam_or_nsfw(article_text)
@@ -7136,7 +8429,7 @@ class XAutomationEngine:
                         handle = href.strip("/").split("/")[0].split("?")[0]
 
                         if handle and handle.lower() not in {"home", "explore", "notifications", "messages"} and handle.lower() not in processed_handles:
-                            processed_handles.add(handle.lower())
+                            self._mark_session_processed(handle.lower())
                             target_found_in_round = True
                             empty_rounds = 0
 
@@ -7185,23 +8478,39 @@ class XAutomationEngine:
                                 elif v_reason and ("命中" in v_reason or "实拍" in v_reason or "通过" in v_reason):
                                     self._print(f"👁️ [视觉审视通过] 博主 @{handle}: {v_reason}")
 
-                            self._print(f"🔍 悬停检查博主名片 -> @{handle}...")
-                            move_ok = await human_move_to_fast(page, link, self.personality)
-                            if not move_ok:
-                                break
+                            handle_lower = handle.lower()
+                            cached_user = self.user_cache.get(handle_lower, {})
+                            has_cached_metrics = (
+                                handle_lower in self._scout_candidates
+                                and isinstance(cached_user.get("followers_count"), int)
+                                and cached_user.get("followers_count") >= 0
+                                and isinstance(cached_user.get("friends_count"), int)
+                                and cached_user.get("friends_count") >= 0
+                            )
 
-                            hover_card = await self._detect_hover_card_with_human_dwell(page)
+                            hover_card = None
+                            if has_cached_metrics:
+                                self._print(f"⚡ [透视缓存复用] 博主 @{handle} 核心指标已在透视池，跳过名片悬停 (规避高频接口调用)")
+                                follower_count = cached_user.get("followers_count", -1)
+                                statuses_count = cached_user.get("statuses_count", -1)
+                            else:
+                                self._print(f"🔍 悬停检查博主名片 -> @{handle}...")
+                                move_ok = await human_move_to_fast(page, link, self.personality)
+                                if not move_ok:
+                                    break
 
-                            # 🛡️ 若悬停昵称未唤起名片，自动尝试悬停博主头像（Twitter 头像唤起名片成功率极高）
-                            if not hover_card:
-                                try:
-                                    avatar_link = await article.query_selector('div[data-testid="Tweet-User-Avatar"] a[href^="/"], div[data-testid="Tweet-User-Avatar"]')
-                                    if avatar_link and await human_move_to_fast(page, avatar_link, self.personality):
-                                        hover_card = await self._detect_hover_card_with_human_dwell(page)
-                                except Exception:
-                                    pass
+                                hover_card = await self._detect_hover_card_with_human_dwell(page)
 
-                            follower_count, statuses_count = await self._get_followers_robust(page, handle, hover_card)
+                                # 🛡️ 若悬停昵称未唤起名片，自动尝试悬停博主头像（Twitter 头像唤起名片成功率极高）
+                                if not hover_card:
+                                    try:
+                                        avatar_link = await article.query_selector('div[data-testid="Tweet-User-Avatar"] a[href^="/"], div[data-testid="Tweet-User-Avatar"]')
+                                        if avatar_link and await human_move_to_fast(page, avatar_link, self.personality):
+                                            hover_card = await self._detect_hover_card_with_human_dwell(page)
+                                    except Exception:
+                                        pass
+
+                                follower_count, statuses_count = await self._get_followers_robust(page, handle, hover_card)
 
                             user_info = self.user_cache.get(handle.lower(), {})
                             has_badge = bool(user_info.get("verified", False))
@@ -7379,20 +8688,26 @@ class XAutomationEngine:
                                     follow_reason = "UNREADY"
 
                                     if follow_btn and await self._allow_action("follow", profile_target):
-                                        clicked_ok = await safe_human_click(page, follow_btn, self.personality)
-                                        if not clicked_ok and hasattr(follow_btn, "click"):
-                                            try:
-                                                await follow_btn.click(timeout=2000, force=True)
-                                                clicked_ok = True
-                                            except Exception:
-                                                try:
-                                                    await follow_btn.evaluate("el => el.click()")
-                                                    clicked_ok = True
-                                                except Exception:
-                                                    pass
+                                        # 3.3.2 先赞当前 article -> 等待 1.2~2.5 秒 -> 再点关注
+                                        hovercard_liked_feed = False
+                                        try:
+                                            kw_like_btn = await article.query_selector('button[data-testid="like"]')
+                                            if kw_like_btn and await is_element_fully_loaded(kw_like_btn):
+                                                kw_target_key = await self._article_target_key(article, handle)
+                                                if await self._allow_action("like", kw_target_key) and await safe_human_click(page, kw_like_btn, self.personality, allow_dom_fallback=False):
+                                                    self._record_action("like", kw_target_key)
+                                                    likes_count += 1
+                                                    hovercard_liked_feed = True
+                                                    self._print(f"  └─ 👍 [名片前置破冰赞] 已先点赞 @{handle} 发布的推文")
+                                                    await asyncio.sleep(random.uniform(1.2, 2.5))
+                                        except Exception:
+                                            pass
+
+                                        clicked_ok = await safe_human_click(page, follow_btn, self.personality, allow_dom_fallback=False)
                                         if clicked_ok:
                                             follow_ok, follow_reason = await self._verify_follow_success(page, container=hover_card_check)
                                             if follow_ok:
+                                                await self._handle_follow_verification_outcome(page, handle, True, follow_reason)
                                                 card_follow_success = True
                                                 self._record_action("follow", profile_target)
                                                 self._print(f"➕ [名片直接关注] 目标 @{handle} 于名片层完成关注 (保留原搜索流轨道，免除主页跳转)")
@@ -7402,11 +8717,29 @@ class XAutomationEngine:
                                                 await self._cloud_confirm_target(handle, config)
                                                 if getattr(self, "history_pool", None):
                                                     self.history_pool.mark_visited(self.tag, handle.lower())
+                                                if getattr(config, "authenticity_learning_enabled", False):
+                                                    try:
+                                                        from agent.authenticity_learner import AuthenticityLearner
+                                                        c_bio = user_info.get("description", "") or hover_dom_text
+                                                        c_feats = AuthenticityLearner.extract_life_features(f"{c_bio}\n{article_text}")
+                                                        AuthenticityLearner.record_interacted_candidate(
+                                                            profile_tag=self.tag,
+                                                            target_handle=handle,
+                                                            action_type="follow",
+                                                            features=c_feats,
+                                                        )
+                                                    except Exception:
+                                                        pass
 
                                                 await self._dismiss_hover_card(page)
 
-                                                # 触发包含点赞、书签、转推、ChatGPT 评论的多维拟人社交组合拳
-                                                engaged_likes = await self._like_and_engage_post(page, article, config)
+                                                # 触发包含书签、转推、ChatGPT 评论的多维拟人社交组合拳（避免重复点赞）
+                                                engaged_likes = await self._like_and_engage_post(
+                                                    page,
+                                                    article,
+                                                    config,
+                                                    already_liked=hovercard_liked_feed,
+                                                )
                                                 likes_count += engaged_likes
 
                                                 # 顺藤摸瓜：名片关注成功后，也有机会深入该博主好友圈拓展同好
@@ -7414,7 +8747,7 @@ class XAutomationEngine:
                                                 if config.chain_hop_enabled and remaining_batch > 0 and random.random() < config.chain_hop_ratio:
                                                     self._print(f"🌟 [偶发顺藤摸瓜] 顺便浏览 @{handle} 的好友关注列表...")
                                                     entered_profile = False
-                                                    if await safe_human_click(page, link, self.personality):
+                                                    if await safe_human_click(page, link, self.personality, allow_dom_fallback=False):
                                                         await asyncio.sleep(random.uniform(2.5, 4.0))
                                                         entered_profile = True
                                                     elif hasattr(page, "goto"):
@@ -7444,11 +8777,8 @@ class XAutomationEngine:
                                                         if not back_ok or "search" not in getattr(page, "url", "").lower():
                                                             await self.navigate_to_keyword_search(page, config.keyword)
                                             else:
-                                                if "RATE_LIMITED" in follow_reason:
-                                                    self._print(f"⚠️ 关注触发平台限流 -> @{handle}: {follow_reason}")
-                                                    await self._dismiss_hover_card(page)
-                                                    await self._trigger_follow_limit_circuit_break(page, follow_reason)
-                                                    break
+                                                await self._dismiss_hover_card(page)
+                                                await self._handle_follow_verification_outcome(page, handle, False, follow_reason)
 
                                     if not card_follow_success:
                                         # 🛡️ 达标博主零流失 · 终极保底救火通道：
@@ -7462,79 +8792,77 @@ class XAutomationEngine:
                                         profile_visit_reason = "名片微延迟触发主页保底"
 
                                 if need_profile_visit:
-                                    if profile_visit_reason == "常规主页深度拜访":
-                                        self._print(f"🚶 点击博主昵称，进入 @{handle} 个人主页...")
-                                    else:
-                                        self._print(f"🚶 启动主页保底通道，进入 @{handle} 个人主页...")
-                                    await self._dismiss_hover_card(page)
-                                    entered_p = False
+                                    # 1. 在搜索流先赞当前触发推文（制造强共鸣通知）
+                                    already_liked_feed = False
                                     try:
-                                        if link and await safe_human_click(page, link, self.personality):
-                                            await asyncio.sleep(random.uniform(2.5, 4.0))
-                                            entered_p = True
+                                        kw_like_btn = await article.query_selector('button[data-testid="like"]')
+                                        if kw_like_btn and await is_element_fully_loaded(kw_like_btn):
+                                            kw_target_key = await self._article_target_key(article, handle)
+                                            if await self._allow_action("like", kw_target_key) and await safe_human_click(page, kw_like_btn, self.personality, allow_dom_fallback=False):
+                                                self._record_action("like", kw_target_key)
+                                                likes_count += 1
+                                                already_liked_feed = True
+                                                self._print(f"  └─ 👍 [关键词破冰赞] 已点赞 @{handle} 刚发布的关键词推文")
+                                                await asyncio.sleep(random.uniform(1.2, 2.5))
                                     except Exception:
-                                        entered_p = False
+                                        pass
 
-                                    if not entered_p and hasattr(page, "goto"):
-                                        await self._safe_goto(page, f"https://x.com/{handle}", timeout=15000)
-                                        await asyncio.sleep(2.0)
-                                        entered_p = True
-
-                                    if entered_p:
-                                        p_followed, p_likes = await self._interact_on_profile_page_simple(page, handle)
-                                        if p_followed:
-                                            follows_count += 1
-                                            exec_count += 1
-                                            consecutive_follows += 1
-                                            await self._cloud_confirm_target(handle, config)
-                                            if getattr(self, "history_pool", None):
-                                                self.history_pool.mark_visited(self.tag, handle.lower())
-                                            if getattr(config, "authenticity_learning_enabled", False):
-                                                try:
-                                                    from agent.authenticity_learner import AuthenticityLearner
-                                                    feats = getattr(self, "_current_profile_features", [])
-                                                    AuthenticityLearner.record_interacted_candidate(
-                                                        profile_tag=self.tag,
-                                                        target_handle=handle,
-                                                        action_type="follow",
-                                                        features=feats
-                                                    )
-                                                    self._print(f"  └─ 📥 [自学习特征入库] 已将 @{handle} 生活特征 {feats} 纳入48小时回关复核跟踪池")
-                                                except Exception as rec_err:
-                                                    self.logger.debug("自学习入库失败: %s", rec_err)
-                                            if profile_visit_reason != "常规主页深度拜访":
-                                                self._print(f"✅ 【主页保底生效】博主 @{handle} 已顺利完成关注与点赞，无一人浪费！")
-                                        likes_count += p_likes
-
-                                        remaining_batch = batch_limit - exec_count
-                                        if config.chain_hop_enabled and remaining_batch > 0 and random.random() < config.chain_hop_ratio:
-                                            self._print(f"🌟 [偶发顺藤摸瓜] 顺便浏览 @{handle} 的好友关注列表...")
-                                            c_e, c_l, c_f, c_v = await self._chain_hop_following_exploration(
-                                                page,
-                                                handle,
-                                                config,
-                                                current_chain_depth=1,
-                                                current_total_exec=current_total_exec + exec_count,
-                                                remaining_batch_budget=remaining_batch,
-                                            )
-                                            exec_count += c_e
-                                            likes_count += c_l
-                                            follows_count += c_f
-                                            views_count += c_v
-                                            consecutive_follows += c_f
-                                            did_hop = True
-
-                                        if getattr(self, "_in_situ_list_active", False):
-                                            self._print(f"🏠 [原位休眠待命] 当前批次达成，保持在博主 @{handle} 好友列表页原地休眠，不再后退...")
-                                            break
-
-                                        self._print("🔙 深度拜访结束，优先后退恢复搜索推文轨道...")
-                                        back_ok = await self._safe_go_back(page)
-                                        if not back_ok or "search" not in getattr(page, "url", "").lower():
-                                            self._print("⚠️ 无法后退恢复推文列表，平滑重新导航搜索页...")
-                                            await self.navigate_to_keyword_search(page, config.keyword)
+                                    if profile_visit_reason == "常规主页深度拜访":
+                                        self._print(f"🚶 打开子标签页深度拜访 @{handle} 个人主页 (保住主搜索流游标与 DOM)...")
                                     else:
-                                        self._print(f"⚠️ 无法进入博主 @{handle} 个人主页，跳过")
+                                        self._print(f"🚶 打开子标签页启动主页保底通道，进入 @{handle} 个人主页...")
+                                    await self._dismiss_hover_card(page)
+
+                                    sub_page = None
+                                    p_followed = False
+                                    p_likes = 0
+                                    try:
+                                        sub_page = await page.context.new_page()
+                                        await self._prepare_sub_page(sub_page, config)
+                                        search_ref = str(getattr(page, "url", "") or "https://x.com/search")
+                                        await self._safe_goto(sub_page, f"https://x.com/{handle}", referer=search_ref, timeout=15000)
+                                        await asyncio.sleep(random.uniform(1.8, 3.0))
+                                        p_followed, p_likes = await self._interact_on_profile_page_simple(sub_page, handle, already_liked_on_feed=already_liked_feed)
+                                    finally:
+                                        if sub_page is not None:
+                                            try:
+                                                await sub_page.close()
+                                            except Exception:
+                                                pass
+                                        await self._ensure_page_focus_emulation(page)
+
+                                    if p_followed:
+                                        follows_count += 1
+                                        exec_count += 1
+                                        consecutive_follows += 1
+                                        await self._cloud_confirm_target(handle, config)
+                                        if getattr(self, "history_pool", None):
+                                            self.history_pool.mark_visited(self.tag, handle.lower())
+                                        if profile_visit_reason != "常规主页深度拜访":
+                                            self._print(f"✅ 【主页保底生效】博主 @{handle} 已顺利完成关注与点赞，无一人浪费！")
+                                    likes_count += p_likes
+
+                                    remaining_batch = batch_limit - exec_count
+                                    if config.chain_hop_enabled and remaining_batch > 0 and random.random() < config.chain_hop_ratio:
+                                        self._print(f"🌟 [偶发顺藤摸瓜] 顺便浏览 @{handle} 的好友关注列表...")
+                                        c_e, c_l, c_f, c_v = await self._chain_hop_following_exploration(
+                                            page,
+                                            handle,
+                                            config,
+                                            current_chain_depth=1,
+                                            current_total_exec=current_total_exec + exec_count,
+                                            remaining_batch_budget=remaining_batch,
+                                        )
+                                        exec_count += c_e
+                                        likes_count += c_l
+                                        follows_count += c_f
+                                        views_count += c_v
+                                        consecutive_follows += c_f
+                                        did_hop = True
+
+                                    if getattr(self, "_in_situ_list_active", False):
+                                        self._print(f"🏠 [原位休眠待命] 当前批次达成，保持在列表页原地休眠，不再后退...")
+                                        break
 
                                 self._report_progress(
                                     processed_count=current_total_exec + exec_count,
@@ -7598,15 +8926,7 @@ class XAutomationEngine:
                         await asyncio.sleep(random.uniform(1.8, 3.0))
                     continue
 
-                empty_reload_limit = 12 if getattr(config, "graphql_scout_filter_enabled", True) else 6
-                if empty_rounds >= empty_reload_limit:
-                    self._print(f"⚠️ 连续 {empty_rounds} 轮未发现新推文，刷新页面...")
-                    try:
-                        await page.reload(wait_until="domcontentloaded", timeout=12000)
-                        await asyncio.sleep(4.0)
-                    except Exception:
-                        pass
-                    empty_rounds = 0
+
             else:
                 consecutive_scrolls = 0
                 empty_rounds = 0
@@ -8004,7 +9324,15 @@ class XAutomationEngine:
                         if not cand_handle or cand_handle.lower() == getattr(self, "my_username", "").lower():
                             continue
 
-                        if cand_handle.lower() in processed_handles:
+                        cand_lower = cand_handle.lower()
+                        if cand_lower in processed_handles:
+                            continue
+
+                        # 1. 接入 GraphQL 透视淘汰池
+                        if cand_lower in self._scout_rejected_handles:
+                            scout_r = self._scout_rejection_reasons.get(cand_lower, "底层透视淘汰")
+                            self._print(f"  └─ ⚡ [透视秒筛] 跳过好友 @{cand_handle}: {scout_r}")
+                            processed_handles.add(cand_lower)
                             continue
 
                         # 前置毫秒级私密锁推识别：若 UserCell 中含有锁推小图标，直接跳过，杜绝进入死胡同
@@ -8100,6 +9428,17 @@ class XAutomationEngine:
 
                         follower_count, _ = await self._get_followers_robust(page, cand_handle, hover_card)
                         is_match = (0 <= follower_count <= config.max_follower_threshold)
+
+                        # 2. 增加互关友好比门槛：校验 friends_count
+                        if is_match:
+                            cand_cached = self.user_cache.get(cand_lower, {})
+                            friends_cnt = cand_cached.get("friends_count", -1)
+                            if follower_count >= 15 and isinstance(friends_cnt, int) and friends_cnt >= 0:
+                                ratio = friends_cnt / max(1, follower_count)
+                                if ratio < 0.45:
+                                    self._print(f"  └─ ⏩ 跳过好友 @{cand_handle}: 关注/粉丝比过低 ({ratio:.2f})，互关意愿低")
+                                    await self._dismiss_hover_card(page)
+                                    continue
 
                         if is_match:
                             self._print(f"  └─ 🎯 [顺藤发现同好] 好友 @{cand_handle} (粉丝数: {follower_count} <= {config.max_follower_threshold})")
@@ -8248,6 +9587,74 @@ class XAutomationEngine:
                 self._chain_backtrack()
 
         return exec_count, likes_count, follows_count, views_count
+
+    def _select_next_keyword(self, keywords_list: list[str], batch_index: int) -> str:
+        """多关键词加权自适应轮换：优先高产出词并降权连续 0 命中词"""
+        if not keywords_list:
+            return ""
+        if len(keywords_list) == 1:
+            return keywords_list[0]
+        if batch_index <= len(keywords_list):
+            return keywords_list[(batch_index - 1) % len(keywords_list)]
+        stats = getattr(self, "_keyword_stats", {})
+        weights: list[float] = []
+        for kw in keywords_list:
+            st = stats.get(kw, {})
+            follows = int(st.get("follows", 0) or 0)
+            empty_streak = int(st.get("empty_streak", 0) or 0)
+            w = max(0.25, (follows + 1.5) / (1.0 + empty_streak * 0.75))
+            weights.append(w)
+        try:
+            return random.choices(keywords_list, weights=weights, k=1)[0]
+        except Exception:
+            return keywords_list[(batch_index - 1) % len(keywords_list)]
+
+    async def _maybe_post_casual_tweet(self, page: Any, config: AutomationConfig) -> bool:
+        """在批次间隙偶发一条符合人设的原创日常短推文，提升自然真人活跃权重（每日至多 1 条）"""
+        if not getattr(config, "casual_tweet_enabled", False) or getattr(config, "dry_run", False):
+            return False
+        today_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        if getattr(self, "_last_casual_tweet_date", "") == today_str:
+            return False
+        if not await self._allow_action("tweet", f"daily:{today_str}"):
+            return False
+        topic = str(getattr(config, "casual_tweet_topic", "") or "").strip()
+        seed_prompt = topic or f"{config.keyword or 'daily coffee and weekend plans'}"
+        persona_cfg = getattr(config, "ai_persona", {}) or {}
+        custom_prompt = str(persona_cfg.get("system_prompt", "") or "")
+        custom_model = str(persona_cfg.get("custom_model", "") or "")
+        post_text = await asyncio.to_thread(
+            generate_casual_tweet,
+            seed_prompt,
+            "",
+            "",
+            custom_model or None,
+            custom_prompt,
+            0.85,
+        )
+        if not post_text or not post_text.strip():
+            return False
+        try:
+            if "x.com/home" not in str(getattr(page, "url", "")).lower():
+                await self._safe_goto(page, "https://x.com/home", timeout=15000)
+                await asyncio.sleep(random.uniform(1.8, 3.0))
+            box = await page.query_selector('div[data-testid="tweetTextarea_0"]')
+            if not box or not await is_element_fully_loaded(box):
+                return False
+            await human_type_text(page, box, post_text.strip()[:220])
+            await asyncio.sleep(random.uniform(0.8, 1.5))
+            post_btn = await page.query_selector('button[data-testid="tweetButtonInline"]')
+            if post_btn and await safe_human_click(page, post_btn, self.personality, allow_dom_fallback=False):
+                self._record_action("tweet", f"daily:{today_str}")
+                self._last_casual_tweet_date = today_str
+                self._print(f"📝 [日常养号发推] 已发布轻量原创生活贴: \"{post_text.strip()[:45]}\"")
+                await asyncio.sleep(random.uniform(2.0, 4.0))
+                return True
+        except CONTROL_EXCEPTION_TYPES:
+            raise
+        except Exception as exc:
+            self.logger.debug("日常养号发推跳过: %s", exc)
+        return False
 
     async def _run_chat_only_batch(
         self,
@@ -8398,7 +9805,7 @@ class XAutomationEngine:
 
                 if not user_cells:
                     empty_scrolls += 1
-                    if empty_scrolls >= 4:
+                    if empty_scrolls >= 6:
                         self._print(f"ℹ️ 博主 @{creator_handle} 的粉丝列表未加载出数据或已触底，切换至下一目标博主")
                         self._target_creator_idx = (curr_idx + 1) % len(target_creators)
                         break
@@ -8434,6 +9841,12 @@ class XAutomationEngine:
                     if cand_lower in processed_handles:
                         continue
 
+                    if cand_lower in self._scout_rejected_handles:
+                        reason = self._scout_rejection_reasons.get(cand_lower, "底层透视淘汰")
+                        self._print(f"  └─ ⚡ [透视秒筛] 跳过粉丝 @{cand_handle}: {reason}")
+                        processed_handles.add(cand_lower)
+                        continue
+
                     # 1. 锁推私密号识别
                     try:
                         if hasattr(cell, "query_selector") and await cell.query_selector('svg[data-testid="icon-lock"]'):
@@ -8451,7 +9864,9 @@ class XAutomationEngine:
 
                     # 3. 提取 UserCell 初步文本并核验黑名单（Phase 1: 毫秒级初筛）
                     cell_text = await cell.inner_text() if hasattr(cell, "inner_text") else ""
-                    lines = [l.strip() for l in cell_text.split("\n") if l.strip()]
+                    raw_lines = [l.strip() for l in cell_text.split("\n") if l.strip()]
+                    ui_buttons = {"Follow", "Following", "Follows you", "フォロー", "フォロー中", "フォローされています", "关注", "正在关注", "关注了你"}
+                    lines = [l for l in raw_lines if l not in ui_buttons]
                     display_name = lines[0] if lines else cand_handle
                     bio_snippet = " ".join(lines[2:]) if len(lines) > 2 else ""
 
@@ -8524,20 +9939,27 @@ class XAutomationEngine:
                         self._print(f"  └─ ☁️ [云端去重] 粉丝 @{cand_handle} 已被矩阵其他账号认领，跳过")
                         continue
 
-                    # 访问粉丝个人主页深度抓取推文并做 Phase 2 完整终审与互动
+                    # 访问粉丝个人主页深度抓取推文并做 Phase 2 完整终审与互动（改用子标签页模式，保全主页面 DOM 与滚动游标）
                     self._print(f"  └─ 🚶 拜访粉丝 @{cand_handle} 主页（准备核验推文与执行互动）...")
+                    sub_page = None
+                    p_followed, p_likes = False, 0
                     try:
-                        await self._safe_goto(page, f"https://x.com/{cand_handle}", timeout=15000)
-                        await asyncio.sleep(random.uniform(2.0, 3.2))
+                        sub_page = await page.context.new_page()
+                        await self._prepare_sub_page(sub_page, config)
+                        await self._safe_goto(sub_page, f"https://x.com/{cand_handle}", timeout=15000)
+                        await asyncio.sleep(random.uniform(1.8, 3.0))
+                        p_followed, p_likes = await self._interact_on_profile_page_simple(sub_page, cand_handle)
                     except CONTROL_EXCEPTION_TYPES:
                         raise
                     except Exception as goto_err:
                         self._print(f"  └─ ⚠️ 无法打开粉丝 @{cand_handle} 主页: {goto_err}")
-                        await self._safe_go_back(page)
-                        continue
-
-                    # 深度互动执行：内部已包含 Phase 2 (Profile Header, Bio, Recent Tweets) 的 check_user_blacklist 一票否决
-                    p_followed, p_likes = await self._interact_on_profile_page_simple(page, cand_handle)
+                    finally:
+                        if sub_page is not None:
+                            try:
+                                await sub_page.close()
+                            except Exception:
+                                pass
+                        await self._ensure_page_focus_emulation(page)
 
                     # 累加该目标博主已处理粉丝计数
                     self._creator_scanned_counts[creator_key] = self._creator_scanned_counts.get(creator_key, 0) + 1
@@ -8558,27 +9980,6 @@ class XAutomationEngine:
                         action_delay = random.uniform(min_delay, max_delay)
                         self._print(f"  └─ ⏱️ [频控休整] 随机等待 {action_delay:.1f} 秒 (设定区间: {min_delay}~{max_delay}s)...")
                         await self._sleep_with_control(action_delay)
-
-                    # 原地平滑回退至博主粉丝列表 (利用 SPA 缓存保持滚动高度与 DOM 渲染)
-                    try:
-                        went_back = await self._safe_go_back(page)
-                        curr_url = str(getattr(page, "url", "") or "").lower()
-                        if not went_back or f"/{creator_handle.lower()}/followers" not in curr_url:
-                            self._print(f"  └─ 🧭 回退未对准粉丝列表，校准重定位至: @{creator_handle}/followers")
-                            await self._safe_goto(page, target_followers_url, timeout=12000)
-                            await asyncio.sleep(random.uniform(1.8, 2.5))
-                            if accumulated_scroll_px > 400:
-                                self._print(f"  └─ 📜 恢复粉丝列表浏览深度 (~{accumulated_scroll_px}px)...")
-                                recovered = 0
-                                while recovered < accumulated_scroll_px:
-                                    step = min(random.randint(320, 500), accumulated_scroll_px - recovered)
-                                    await self._scroll_with_control(page, distance=step)
-                                    recovered += step
-                                    await asyncio.sleep(random.uniform(0.3, 0.7))
-                    except CONTROL_EXCEPTION_TYPES:
-                        raise
-                    except Exception:
-                        pass
 
                 # 第三阶段：滚屏与触底检测（彻底根治死循环滚动）
                 if not found_new_candidate:
@@ -8604,11 +10005,18 @@ class XAutomationEngine:
                     except Exception:
                         pass
 
-                    # 触底双重判定：连续 4 次滚屏无新候选人，且页面高度停止增长（已到底部）
-                    if empty_scrolls >= 4 and (curr_scroll_h == prev_scroll_h or curr_scroll_h == 0):
-                        self._print(f"ℹ️ 博主 @{creator_handle} 的粉丝已全部探寻完毕（页面触底且无新内容），切换至下一目标博主")
-                        self._target_creator_idx = (curr_idx + 1) % len(target_creators)
-                        break
+                    # 触底双重判定：连续 6 次滚屏无新候选人，且页面高度停止增长（已到底部）
+                    if empty_scrolls >= 6:
+                        await asyncio.sleep(1.5)
+                        try:
+                            if hasattr(page, "evaluate"):
+                                curr_scroll_h = await page.evaluate("() => document.body.scrollHeight")
+                        except Exception:
+                            pass
+                        if curr_scroll_h == prev_scroll_h or curr_scroll_h == 0:
+                            self._print(f"ℹ️ 博主 @{creator_handle} 的粉丝已全部探寻完毕（页面触底且无新内容），切换至下一目标博主")
+                            self._target_creator_idx = (curr_idx + 1) % len(target_creators)
+                            break
                 else:
                     empty_scrolls = 0
                     scroll_dist = random.randint(280, 450)
@@ -8630,13 +10038,35 @@ class XAutomationEngine:
         self._active_config = config
         self._comments_total = 0
 
-        if config.daily_tasks_used >= config.daily_task_limit:
+        if config.warmup_ramp_enabled:
+            try:
+                active_days = self.history_pool.get_account_active_days(self.tag) if getattr(self, "history_pool", None) else 0
+                if active_days <= 1:
+                    ramp_cap = 15
+                elif active_days <= 3:
+                    ramp_cap = 25
+                elif active_days <= 6:
+                    ramp_cap = 45
+                else:
+                    ramp_cap = config.daily_task_limit
+                effective_daily_limit = min(config.daily_task_limit, ramp_cap)
+                if effective_daily_limit < config.daily_task_limit:
+                    self._print(
+                        f"🌱 [新号阶梯养号] 账号累计活跃 {active_days} 天，本日上限平滑限制为 "
+                        f"{effective_daily_limit} 人 (配置上限: {config.daily_task_limit})"
+                    )
+            except Exception:
+                effective_daily_limit = config.daily_task_limit
+        else:
+            effective_daily_limit = config.daily_task_limit
+
+        if config.daily_tasks_used >= effective_daily_limit:
             return {
                 "status": "SKIPPED",
                 "read_only": True,
                 "reason": "DAILY_TASK_LIMIT_REACHED",
                 "daily_tasks_used": config.daily_tasks_used,
-                "daily_task_limit": config.daily_task_limit,
+                "daily_task_limit": effective_daily_limit,
                 "likes": 0, "like_count": 0, "likes_today": 0,
                 "follows": 0, "follow_count": 0, "follows_today": 0,
                 "comments": 0, "scanned_posts": 0,
@@ -8674,6 +10104,8 @@ class XAutomationEngine:
         elif config.outreach_mode == "target_followers":
             targets_desc = f"{len(config.target_creators)} 位博主" if config.target_creators else "未指定目标"
             self._print(f"👥 [拓客工作模式: 扫博主粉丝模式] (批量深挖目标博主粉丝群 | 目标: {targets_desc} | 单博主上限: {config.max_followers_per_target} 人)")
+        elif config.outreach_mode == "network_hop":
+            self._print("🌐 [拓客工作模式: 纯私域关系网摸瓜模式] (优先扫目标博主关系网，未设目标时自动链式裂变)")
         elif config.chain_hop_enabled:
             depth_desc = "无限制" if config.max_chain_depth == 0 else f"{config.max_chain_depth} 层"
             self._print(f"🌟 [顺藤摸瓜关系网] 已就绪 (递归限深: {depth_desc} | 触发率: {int(config.chain_hop_ratio * 100)}%)")
@@ -8711,10 +10143,26 @@ class XAutomationEngine:
             self._print("⚪ [真人级视觉审视引擎] 未开启 (仅执行常规文字与卡片指标初筛)")
         self._print("==========================================\n")
 
+        pw_error_types: list[type[BaseException]] = []
+        async_playwright = None
         try:
-            from playwright.async_api import async_playwright, Error as PlaywrightError
-        except ImportError as exc:
-            raise AutomationEngineError("Playwright 未安装") from exc
+            from patchright.async_api import async_playwright as _pr_ap, Error as _pr_err
+            async_playwright = _pr_ap
+            pw_error_types.append(_pr_err)
+            self._print("🛡️ [CDP连接驱动] 已优先载入 Patchright 免 Runtime.enable 防侦测驱动")
+        except ImportError:
+            pass
+        try:
+            from playwright.async_api import async_playwright as _pw_ap, Error as _pw_err
+            if async_playwright is None:
+                async_playwright = _pw_ap
+            if _pw_err not in pw_error_types:
+                pw_error_types.append(_pw_err)
+        except ImportError:
+            pass
+        if async_playwright is None or not pw_error_types:
+            raise AutomationEngineError("Playwright / Patchright 未安装")
+        PlaywrightError = tuple(pw_error_types)
 
         total_exec = 0
         total_likes = 0
@@ -8732,9 +10180,12 @@ class XAutomationEngine:
         dialog_listener = None
         context_page_listener = None
 
-        # 💡 时间窗口与【动态配额上限】计算函数 (统一采用北京/上海时间 UTC+8，完整判定上午、下午及晚间时段)
+        # 💡 时间窗口与【动态配额上限】计算函数 (优先使用账号目标时区，未设定则自动回退 UTC+8)
         def get_time_window_status(current_total: int, daily_limit: int) -> tuple[bool, str, int]:
-            return self.evaluate_time_window(current_total, daily_limit)
+            effective_tz = getattr(self, "_cached_detected_timezone", "") or (
+                config.cdp_override_timezone if getattr(config, "cdp_override_timezone", "auto") != "auto" else ""
+            )
+            return self.evaluate_time_window(current_total, daily_limit, tz_name=effective_tz)
 
 
         try:
@@ -8742,117 +10193,19 @@ class XAutomationEngine:
                 browser = await playwright.chromium.connect_over_cdp(self.cdp_url)
                 context = browser.contexts[0] if browser.contexts else await browser.new_context()
 
-                # 🛡️ 注入隐形防风控自愈补丁：彻底抹除自动化 webdriver 特征、补全 window.chrome 并中和 Console 诱饵探针
+                # 🛡️ 注入隐蔽兜底补丁：保持原生原型链，仅在必要时兜底修正 navigator.webdriver
                 try:
                     add_init_script = getattr(context, "add_init_script", None)
                     if callable(add_init_script):
                         stealth_script = """
                         try {
-                            if ('webdriver' in Navigator.prototype) {
-                                delete Navigator.prototype.webdriver;
+                            if (navigator.webdriver === true) {
+                                Object.defineProperty(Navigator.prototype, 'webdriver', {
+                                    get: () => false,
+                                    enumerable: true,
+                                    configurable: true
+                                });
                             }
-                            Object.defineProperty(navigator, 'webdriver', {
-                                get: () => undefined,
-                                enumerable: false,
-                                configurable: true
-                            });
-                        } catch (e) {}
-
-                        try {
-                            if (!window.chrome) {
-                                window.chrome = {};
-                            }
-                            if (!window.chrome.runtime) {
-                                window.chrome.runtime = {
-                                    OnInstalledReason: { INSTALL: "install", UPDATE: "update", CHROME_UPDATE: "chrome_update", SHARED_MODULE_UPDATE: "shared_module_update" },
-                                    OnRestartRequiredReason: { APP_UPDATE: "app_update", OS_UPDATE: "os_update", PERIODIC: "periodic" },
-                                    PlatformArch: { ARM: "arm", ARM64: "arm64", MIPS: "mips", MIPS64: "mips64", X86_32: "x86-32", X86_64: "x86-64" },
-                                    PlatformNaclArch: { ARM: "arm", MIPS: "mips", MIPS64: "mips64", X86_32: "x86-32", X86_64: "x86-64" },
-                                    PlatformOs: { ANDROID: "android", CROS: "cros", LINUX: "linux", MAC: "mac", OPENBSD: "openbsd", WIN: "win" }
-                                };
-                            }
-                        } catch (e) {}
-
-                        // 🛡️ 防风控 Console 诱饵探针中和 (Neutralize Console Getter Traps)
-                        // 反爬探针 (DataDome / Arkose / X) 会向 console.debug/log 传入含 getter 的诱饵对象，
-                        // CDP 开启时 DevTools 格式化对象会自动触发 getter，从而判定为自动化脚本。
-                        try {
-                            const nativeToString = Function.prototype.toString;
-                            const toStringMap = new WeakMap();
-
-                            Function.prototype.toString = new Proxy(nativeToString, {
-                                apply(target, thisArg, args) {
-                                    if (toStringMap.has(thisArg)) {
-                                        return toStringMap.get(thisArg);
-                                    }
-                                    return Reflect.apply(target, thisArg, args);
-                                }
-                            });
-                            toStringMap.set(Function.prototype.toString, 'function toString() { [native code] }');
-
-                            function isBait(arg) {
-                                if (!arg || typeof arg !== 'object') return false;
-                                try {
-                                    if (Object.prototype.hasOwnProperty.call(arg, 'toString') || Object.prototype.hasOwnProperty.call(arg, 'valueOf')) {
-                                        return true;
-                                    }
-                                    let curr = arg;
-                                    for (let d = 0; d < 2 && curr && curr !== Object.prototype; d++) {
-                                        const descs = Object.getOwnPropertyDescriptors(curr);
-                                        for (const k of Object.keys(descs)) {
-                                            if (typeof descs[k].get === 'function') {
-                                                return true;
-                                            }
-                                        }
-                                        curr = Object.getPrototypeOf(curr);
-                                    }
-                                } catch(e) {}
-                                return false;
-                            }
-
-                            const consoleMethods = ['debug', 'log', 'info', 'warn', 'dir'];
-                            for (const method of consoleMethods) {
-                                if (typeof console[method] === 'function') {
-                                    const orig = console[method];
-                                    const wrapped = new Proxy(orig, {
-                                        apply(target, thisArg, args) {
-                                            try {
-                                                const safeArgs = args.map(a => isBait(a) ? '[Object]' : a);
-                                                return Reflect.apply(target, thisArg, safeArgs);
-                                            } catch (e) {
-                                                return undefined;
-                                            }
-                                        }
-                                    });
-                                    toStringMap.set(wrapped, `function ${method}() { [native code] }`);
-                                    console[method] = wrapped;
-                                }
-                            }
-
-                            // 🛡️ 后台静默运行防风控掩护 (Background Focus & Visibility Masquerade)
-                            try {
-                                if (typeof Document !== 'undefined') {
-                                    Object.defineProperty(Document.prototype, 'visibilityState', {
-                                        get: () => 'visible',
-                                        enumerable: true,
-                                        configurable: true
-                                    });
-                                    Object.defineProperty(Document.prototype, 'hidden', {
-                                        get: () => false,
-                                        enumerable: true,
-                                        configurable: true
-                                    });
-                                }
-                                if (typeof document !== 'undefined' && typeof document.hasFocus === 'function') {
-                                    const origHasFocus = document.hasFocus;
-                                    const fakeHasFocus = function hasFocus() { return true; };
-                                    toStringMap.set(fakeHasFocus, 'function hasFocus() { [native code] }');
-                                    document.hasFocus = new Proxy(origHasFocus, {
-                                        apply() { return true; }
-                                    });
-                                    toStringMap.set(document.hasFocus, 'function hasFocus() { [native code] }');
-                                }
-                            } catch (e) {}
                         } catch (e) {}
                         """
                         init_res = add_init_script(stealth_script)
@@ -8908,6 +10261,11 @@ class XAutomationEngine:
                         }
 
                 self._setup_page_listeners(page)
+                try:
+                    if not self.my_username and hasattr(page, "query_selector"):
+                        await self._get_my_username(page)
+                except Exception:
+                    pass
 
                 # 🛡️ 注册 context.on("page") 多标签智能猎杀守卫（白名单放行 X 页面与系统页，秒关外部官网）
                 async def _on_new_page_opened(new_p: Any) -> None:
@@ -8940,24 +10298,6 @@ class XAutomationEngine:
                 context_page_listener = lambda p: asyncio.create_task(_on_new_page_opened(p))
                 if hasattr(context, "on"):
                     context.on("page", context_page_listener)
-
-                # 🛡️ 注入轻量防跳出脚本，改写 window.open 防止脚本弹窗
-                try:
-                    if hasattr(page, "add_init_script"):
-                        await page.add_init_script("""
-                            try {
-                                const _origOpen = window.open;
-                                window.open = function(url, target, features) {
-                                    if (url && (url.startsWith('/') || url.includes('x.com') || url.includes('twitter.com'))) {
-                                        return _origOpen.apply(this, arguments);
-                                    }
-                                    console.warn('[Automation Guard] Blocked external popup:', url);
-                                    return null;
-                                };
-                            } catch(e) {}
-                        """)
-                except Exception:
-                    pass
 
                 await self._assert_no_challenge(page)
                 page_ready = await self._wait_for_page_ready(page, timeout_sec=10.0)
@@ -8992,12 +10332,20 @@ class XAutomationEngine:
                                     "processed_count": 0, "likes": 0, "follows": 0, "comments": 0, "scanned_posts": 0,
                                 }
 
-                if config.cold_start_warmup_enabled:
+                if config.cold_start_warmup_enabled and config.outreach_mode != "chat_only":
                     await self._do_cold_start_warmup(page, config)
 
                 # 🧹 关注比例智能维护：巡检并优雅取关超期未回关博主
-                if config.smart_unfollow_enabled and not getattr(self, "_cleaned_unreciprocated_today", False):
+                if config.smart_unfollow_enabled and config.outreach_mode != "chat_only" and not getattr(self, "_cleaned_unreciprocated_today", False):
                     await self._clean_unreciprocated_follows(page, config)
+
+                # 🧠 48小时回关强化学习到期结算调度
+                try:
+                    settled_cnt = AuthenticityLearner.check_and_reinforce_feedback(self._check_followback_status)
+                    if settled_cnt > 0:
+                        self._print(f"🧠 [自学习闭环] 成功结算 {settled_cnt} 条 48 小时到期回关指标，画像特征库完成动态权重强化！")
+                except Exception as fb_err:
+                    self.logger.debug("强化学习结算调度异常: %s", fb_err)
 
                 # 💬 首轮启动收件箱与通知回关巡视
                 if getattr(config, "auto_reply_inbox_enabled", True):
@@ -9007,8 +10355,13 @@ class XAutomationEngine:
 
                 batch_index = 1
 
-                while total_exec < config.daily_task_limit:
-                    current_keyword = keywords_list[(batch_index - 1) % len(keywords_list)] if keywords_list else ""
+                while total_exec < effective_daily_limit:
+                    current_keyword = self._select_next_keyword(keywords_list, batch_index)
+                    if current_keyword and current_keyword != getattr(self, "_last_active_keyword", ""):
+                        if getattr(self, "_last_active_keyword", ""):
+                            self._scout_candidates.clear()
+                            self._scout_rejection_reasons.clear()
+                        self._last_active_keyword = current_keyword
 
                     # 💡 校验时间窗口并获取当前窗口的【阶段目标上限】
                     if config.bypass_time_window:
@@ -9017,7 +10370,7 @@ class XAutomationEngine:
                             win_desc = "全时段全速运行"
                         else:
                             win_desc = "立即执行" if config.schedule_mode == "immediate" else ("微批次轮换" if config.single_batch_mode else "自定义定时")
-                        stage_limit = config.daily_task_limit
+                        stage_limit = effective_daily_limit
 
                         # 提示时段状态
                         tz = timezone(timedelta(hours=8))
@@ -9036,7 +10389,7 @@ class XAutomationEngine:
                                     f"提示：当前处于非标准工作时段；因已选择【{win_desc}】模式，跳过时段待机限制，继续正常执行拓客操作！"
                                 )
                     else:
-                        is_allowed, win_desc, stage_limit = get_time_window_status(total_exec, config.daily_task_limit)
+                        is_allowed, win_desc, stage_limit = get_time_window_status(total_exec, effective_daily_limit)
 
                     if not is_allowed:
                         self._print(f"🌙 [{win_desc}] 触发待机等待，每 10 分钟自动检测下一阶段...")
@@ -9045,10 +10398,10 @@ class XAutomationEngine:
 
                     kw_disp = f"当前轮询关键词: '{current_keyword}'" if current_keyword else "信息流来源: X 首页推荐流"
                     self._print(f"\n🚀 当前处于 [{win_desc}] - 开始第 {batch_index} 批次任务 | {kw_disp}")
-                    self._print(f"📊 阶段进度: {total_exec}/{stage_limit} (全天总目标: {config.daily_task_limit})...")
+                    self._print(f"📊 阶段进度: {total_exec}/{stage_limit} (全天总目标: {effective_daily_limit})...")
 
                     # 动态计算当前批次的目标限制，防止跨越阶段配额上限，并完全透传所有用户自定义配置
-                    batch_max = min(stage_limit - total_exec, config.daily_task_limit - total_exec)
+                    batch_max = min(stage_limit - total_exec, effective_daily_limit - total_exec)
                     batch_config = AutomationConfig.from_mapping({
                         **(custom_config or {}),
                         "keyword": current_keyword,
@@ -9083,6 +10436,26 @@ class XAutomationEngine:
                                 total_follows,
                                 total_views,
                             )
+                        elif config.outreach_mode == "network_hop":
+                            # 纯私域关系网模式：若已配置 target_creators 则直接按扫粉丝/关系网执行；否则回退到 keyword_chain
+                            if config.target_creators:
+                                e_cnt, l_cnt, f_cnt, v_cnt = await self._run_target_followers_batch(
+                                    page,
+                                    batch_config,
+                                    total_exec,
+                                    total_likes,
+                                    total_follows,
+                                    total_views,
+                                )
+                            else:
+                                e_cnt, l_cnt, f_cnt, v_cnt = await self._run_keyword_chain_fission_batch(
+                                    page,
+                                    batch_config,
+                                    total_exec,
+                                    total_likes,
+                                    total_follows,
+                                    total_views,
+                                )
                         else:
                             curr_u = str(getattr(page, "url", "")).lower()
                             seed_h = str(getattr(self, "_in_situ_seed_handle", "") or "").lower()
@@ -9142,6 +10515,12 @@ class XAutomationEngine:
                     total_follows += f_cnt
                     total_views += v_cnt
 
+                    if current_keyword:
+                        kw_st = self._keyword_stats.setdefault(current_keyword, {"runs": 0, "follows": 0, "empty_streak": 0})
+                        kw_st["runs"] += 1
+                        kw_st["follows"] += f_cnt
+                        kw_st["empty_streak"] = 0 if e_cnt > 0 else (kw_st["empty_streak"] + 1)
+
                     # 🛡️ 若批次内部捕获到崩溃并暂存了部分已完成数据，在此安全执行标签页重建
                     if getattr(self, "_is_page_crashed", False):
                         self._print("⚠️ [内存溢出自愈] 批次内标记崩溃已安全截流，正在为下一批次无损重建干净标签页...")
@@ -9156,9 +10535,12 @@ class XAutomationEngine:
                         self._print(f"🔄 [微批次模式] 单批次执行完成 (本轮共达成 {total_exec} 人)，交接给轮换调度器...")
                         break
 
-                    if total_exec >= config.daily_task_limit:
-                        self._print(f"🎉 已达到全天任务上限 ({total_exec}/{config.daily_task_limit})，全天自动化完美收官！")
+                    if total_exec >= effective_daily_limit:
+                        self._print(f"🎉 已达到全天任务上限 ({total_exec}/{effective_daily_limit})，全天自动化完美收官！")
                         break
+
+                    if e_cnt > 0 and getattr(config, "casual_tweet_enabled", False) and config.outreach_mode != "chat_only" and random.random() < 0.35:
+                        await self._maybe_post_casual_tweet(page, config)
 
                     is_in_situ_rest = (
                         getattr(self, "_in_situ_list_active", False)
@@ -9166,16 +10548,23 @@ class XAutomationEngine:
                         and getattr(config, "graphql_scout_filter_enabled", True)
                         and getattr(config, "chain_hop_enabled", True)
                     )
-                    if is_in_situ_rest:
+                    if config.outreach_mode == "chat_only":
+                        self._print("💬 [私信值守静息] 保持在私信收件箱就绪状态，进入轻量静息待机...")
+                        try:
+                            await self._maybe_purge_renderer_memory(page, force=False)
+                        except Exception:
+                            pass
+                    elif is_in_situ_rest:
                         self._print(f"🏠 [原位自然休眠·透视深度裂变] 博主 @{self._in_situ_seed_handle} 列表仍有待收割同好，保持在列表页原地休眠，彻底消除跨页面瞬移破绽...")
                     else:
                         self._print("🏠 批次完成：执行轻量级内存与 DOM 泄放，切回 For You 首页休息消痕...")
                         try:
-                            # 迫使 Blink 引擎清空当前累积的数万个 DOM 节点与媒体解码缓存
-                            await page.goto("about:blank", timeout=5000)
-                            await asyncio.sleep(0.5)
                             await self._maybe_purge_renderer_memory(page, force=True)
-                            await page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=8000)
+                            if e_cnt > 0 and getattr(config, "natural_roaming_enabled", True) and random.random() < 0.30:
+                                roam_likes = await self._browse_home_feed(page, config)
+                                total_likes += roam_likes
+                            else:
+                                await page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=8000)
                         except Exception:
                             try:
                                 await page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=8000)
@@ -9184,18 +10573,30 @@ class XAutomationEngine:
 
                     # 💬 收件箱巡检与 AI 自动回聊 (纯私信值守模式已在批次中巡察，此处规避短间隔重复访问)
                     if config.outreach_mode != "chat_only":
-                        if getattr(config, "auto_reply_inbox_enabled", True):
+                        if getattr(config, "auto_reply_inbox_enabled", False):
                             await self._process_inbox_auto_replies(page, config, max_replies=2)
 
                         # 👋 通知中心回关博主自动私信打招呼
                         if getattr(config, "auto_dm_followback_enabled", True):
                             await self._process_followback_greetings(page, config, max_greetings=2)
 
-                    # 批次间隔休息：若本批次未产生关注/互动(0动作0风控负荷)，进入低负荷轮转，无需无谓等待
+                        # 🧠 48小时回关强化学习到期结算调度
+                        try:
+                            settled_cnt = AuthenticityLearner.check_and_reinforce_feedback(self._check_followback_status)
+                            if settled_cnt > 0:
+                                self._print(f"🧠 [自学习闭环] 成功结算 {settled_cnt} 条 48 小时到期回关指标，画像特征库完成动态权重强化！")
+                        except Exception as fb_err:
+                            self.logger.debug("批次间强化学习结算调度异常: %s", fb_err)
+
+                    # 批次间隔休息：若本批次未产生关注/互动(0动作0风控负荷)，启用指数退避避免高频空转刷搜索
                     if e_cnt == 0:
-                        cooldown_min = 2 if config.outreach_mode == "chat_only" else 1
+                        self._consecutive_empty_batches = getattr(self, "_consecutive_empty_batches", 0) + 1
+                        if config.outreach_mode == "chat_only":
+                            cooldown_min = 2
+                        else:
+                            cooldown_min = min(8, 2 ** min(3, self._consecutive_empty_batches))
                         micro_wait = random.randint(3, 8)
-                        preset_label = "💬 私信静息轮转" if config.outreach_mode == "chat_only" else "⚡ 零负荷快速轮转"
+                        preset_label = "💬 私信静息轮转" if config.outreach_mode == "chat_only" else "⚡ 空跑退避轮转"
                         if config.outreach_mode == "chat_only":
                             self._print(
                                 f"💡 [私信值守巡察] 本轮未捕获到新增私信或回关 (0 风控负荷)，"
@@ -9203,17 +10604,18 @@ class XAutomationEngine:
                             )
                         else:
                             self._print(
-                                "💡 [智能快速轮转] 本批次扫描的博主均已被门槛或敏感词过滤 (未产生关注动作，0 风控负荷)，"
-                                "自动将休息缩短为【1 分钟】快速进入下一批次拓客..."
+                                f"💡 [智能退避轮转] 本批次连续第 {self._consecutive_empty_batches} 次未命中有效关注目标，"
+                                f"自动指数退避休息【{cooldown_min} 分钟】防高频空刷触发搜索风控..."
                             )
                     else:
+                        self._consecutive_empty_batches = 0
                         cooldown_min, micro_wait = config.compute_batch_cooldown()
                         preset_label = "⚡ 极速高通量" if config.execution_preset == "turbo" else "🛡️ 拟人安全"
 
                         # 🛬 单日限额软着陆：若开启且单日总进度达到 85%，自动启动末段平滑降速防风控
-                        if config.enable_soft_landing and total_exec >= int(config.daily_task_limit * 0.85):
+                        if config.enable_soft_landing and total_exec >= int(effective_daily_limit * 0.85):
                             cooldown_min = max(cooldown_min, cooldown_min + 1)
-                            self._print(f"🛬 [限额软着陆] 今日进度已达 {total_exec}/{config.daily_task_limit} (>= 85%)，平滑拉长批次休息 (+1 分钟) 防范风控...")
+                            self._print(f"🛬 [限额软着陆] 今日进度已达 {total_exec}/{effective_daily_limit} (>= 85%)，平滑拉长批次休息 (+1 分钟) 防范风控...")
 
                     self._print(f"⏳ 批次结束：开启【{cooldown_min} 分钟】{preset_label}休息倒计时...")
 

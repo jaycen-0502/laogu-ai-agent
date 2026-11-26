@@ -12,6 +12,8 @@ import re
 from typing import Any, Callable
 from urllib.parse import quote
 
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy import select
@@ -19,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from common.release import VERSION
 
-from .models import AppRelease, now
+from .models import Agent, AppRelease, now
 from .security import audit
 
 
@@ -175,6 +177,7 @@ def register_app_update_routes(
     *,
     get_db: Callable,
     current_user: Callable,
+    agent_offline_seconds: int = 90,
 ) -> None:
     @app.get("/api/v1/app/check-update")
     def check_update(
@@ -327,7 +330,60 @@ def register_app_update_routes(
                 "download_url": f"/api/v1/app/releases/{quote(item.version, safe='')}/package" if file_exists else "",
                 "created_at": item.created_at.isoformat() if item.created_at else None,
             })
-        return {"items": result, "total": len(result)}
+        now_utc = datetime.now(timezone.utc)
+        version_totals: Counter[str] = Counter()
+        version_online: Counter[str] = Counter()
+        for agent in db.scalars(select(Agent)):
+            if agent.status == "DELETED":
+                continue
+            ver = (agent.client_version or "").strip() or "unknown"
+            version_totals[ver] += 1
+            last = agent.last_heartbeat
+            if last is not None:
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=timezone.utc)
+                if now_utc - last.astimezone(timezone.utc) <= timedelta(seconds=agent_offline_seconds):
+                    version_online[ver] += 1
+        agent_versions = [
+            {"version": ver, "total": count, "online": version_online.get(ver, 0)}
+            for ver, count in version_totals.most_common()
+        ]
+        return {"items": result, "total": len(result), "agent_versions": agent_versions}
+
+    @app.post("/api/v1/admin/releases/{version}/toggle")
+    @app.post("/api/admin/releases/{version}/toggle")
+    def toggle_release_active(
+        version: str,
+        request: Request,
+        channel: str = Query(default="stable", max_length=32),
+        user=Depends(current_user),
+        db: Session = Depends(get_db),
+    ):
+        if user.role != "ADMIN":
+            raise HTTPException(status_code=403, detail="仅系统管理员可以切换版本启用状态")
+        version = _validate_version(version)
+        channel_name = _validate_channel(channel)
+        item = db.scalar(select(AppRelease).where(AppRelease.version == version, AppRelease.channel == channel_name))
+        if item is None:
+            raise HTTPException(status_code=404, detail="版本记录不存在")
+        item.is_active = not bool(item.is_active)
+        db.commit()
+        audit(
+            db,
+            request,
+            action="APP_RELEASE_TOGGLED",
+            result="SUCCESS",
+            user_id=user.id,
+            resource_type="app_release",
+            resource_id=item.id,
+            message=f"version={version}; channel={channel_name}; is_active={item.is_active}",
+        )
+        return {
+            "ok": True,
+            "version": item.version,
+            "channel": item.channel,
+            "is_active": item.is_active,
+        }
 
     @app.delete("/api/v1/admin/releases/{version}/package-file")
     @app.delete("/api/admin/releases/{version}/package-file")

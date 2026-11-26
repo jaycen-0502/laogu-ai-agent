@@ -43,6 +43,31 @@ func (m *XrayManager) buildRuntimeConfigWithRoute(key string, outbounds []interf
 	}
 	outbounds = sanitizeXrayOutbounds(outbounds)
 	outbounds = pinXrayInsecureTLSOutbounds(outbounds)
+	hasProxyOut := false
+	for _, ob := range outbounds {
+		if obMap, ok := ob.(map[string]interface{}); ok {
+			if tag, _ := obMap["tag"].(string); tag == "proxy-out" {
+				hasProxyOut = true
+				break
+			}
+		}
+	}
+
+	dnsCfg := parseDnsConfig(dnsServers)
+	if dnsCfg == nil {
+		dnsCfg = defaultXrayDNSConfig()
+	}
+	if _, hasTag := dnsCfg["tag"]; !hasTag && hasProxyOut {
+		dnsCfg["tag"] = "dns-internal"
+		rules = append([]interface{}{
+			map[string]interface{}{
+				"type":        "field",
+				"inboundTag":  []string{"dns-internal"},
+				"outboundTag": "proxy-out",
+			},
+		}, rules...)
+	}
+
 	cfgPath := filepath.Join(baseDir, "xray-config.json")
 	cfg := map[string]interface{}{
 		"log": map[string]interface{}{
@@ -72,13 +97,10 @@ func (m *XrayManager) buildRuntimeConfigWithRoute(key string, outbounds []interf
 			},
 		),
 		"routing": map[string]interface{}{
-			"rules": rules,
+			"domainStrategy": "AsIs",
+			"rules":          rules,
 		},
-	}
-	if dnsCfg := parseDnsConfig(dnsServers); dnsCfg != nil {
-		cfg["dns"] = dnsCfg
-	} else {
-		cfg["dns"] = defaultXrayDNSConfig()
+		"dns": dnsCfg,
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -97,8 +119,6 @@ func defaultXrayDNSConfig() map[string]interface{} {
 			"8.8.4.4",
 			"1.1.1.1",
 			"1.0.0.1",
-			"223.5.5.5",
-			"223.6.6.6",
 		},
 	})
 }

@@ -646,6 +646,25 @@ class AIModelRegistry(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class AIRelayNode(Base):
+    """中转站节点配置表 (支持多中转站池与容灾切换)"""
+
+    __tablename__ = "ai_relay_nodes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(120), default="默认中转站")
+    base_url: Mapped[str] = mapped_column(String(500), default="https://api.openai.com/v1")
+    api_key: Mapped[str] = mapped_column(Text, default="")
+    default_model: Mapped[str] = mapped_column(String(120), default="gpt-4o-mini")
+    fallback_model: Mapped[str] = mapped_column(String(120), default="deepseek-chat")
+    timeout: Mapped[int] = mapped_column(Integer, default=15)
+    is_active: Mapped[int] = mapped_column(Integer, default=0)  # 1 为全局主用中转站
+    enable_fallback: Mapped[int] = mapped_column(Integer, default=1)  # 1 为纳入降级链
+    priority: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class AIRelayConfig(Base):
     """全局通道配置表"""
 
@@ -657,6 +676,8 @@ class AIRelayConfig(Base):
     default_model: Mapped[str] = mapped_column(String(120), default="gpt-4o-mini")
     fallback_model: Mapped[str] = mapped_column(String(120), default="deepseek-chat")
     timeout: Mapped[int] = mapped_column(Integer, default=15)
+    fallback_mode: Mapped[str] = mapped_column(String(40), default="CURRENT_RELAY")
+    fallback_relay_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

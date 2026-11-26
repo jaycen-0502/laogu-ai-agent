@@ -137,6 +137,14 @@ def _b64url(value: bytes) -> str:
 
 
 def _license_dict(item: License, device_count: int = 0, online_device_count: int = 0, last_check: datetime | None = None) -> dict:
+    expires_at = item.expires_at
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    effective_status = (
+        "EXPIRED"
+        if item.status == "ACTIVE" and expires_at is not None and expires_at <= datetime.now(timezone.utc)
+        else item.status
+    )
     return {
         "id": item.id,
         "license_id": item.license_id,
@@ -144,7 +152,7 @@ def _license_dict(item: License, device_count: int = 0, online_device_count: int
         "issued_at": item.issued_at.isoformat(),
         "expires_at": item.expires_at.isoformat(),
         "features": item.features or [],
-        "status": item.status,
+        "status": effective_status,
         "offline_grace_days": item.offline_grace_days,
         "created_by": item.created_by,
         "created_at": item.created_at.isoformat(),

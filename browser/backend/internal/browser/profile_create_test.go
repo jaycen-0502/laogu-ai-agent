@@ -103,8 +103,13 @@ func TestGeneratePresetLaunchArgsUsesStandardTimezoneAndLanguage(t *testing.T) {
 		if arg == "--lang=en-US" {
 			hasValidLang = true
 		}
-		if arg == "--excludeSwitches=enable-automation" {
+		if arg == "--disable-blink-features=AutomationControlled" {
 			hasAntiAutomation = true
+		}
+		for _, deprecatedPrefix := range []string{"--geolocation-latitude=", "--geolocation-longitude=", "--js-flags=", "--excludeSwitches=", "--disable-infobars"} {
+			if len(arg) >= len(deprecatedPrefix) && arg[:len(deprecatedPrefix)] == deprecatedPrefix {
+				t.Fatalf("found deprecated or unsafe flag %q in args: %#v", arg, argsUS)
+			}
 		}
 	}
 
@@ -118,7 +123,19 @@ func TestGeneratePresetLaunchArgsUsesStandardTimezoneAndLanguage(t *testing.T) {
 		t.Fatalf("expected valid RFC 5646 --lang=en-US, got args: %#v", argsUS)
 	}
 	if !hasAntiAutomation {
-		t.Fatalf("expected --excludeSwitches=enable-automation in args: %#v", argsUS)
+		t.Fatalf("expected --disable-blink-features=AutomationControlled in args: %#v", argsUS)
+	}
+}
+
+func TestApplyDefaultsPreservesMissingProxyIDWithoutDirectFallback(t *testing.T) {
+	mgr := NewManager(&config.Config{}, t.TempDir())
+	profile := &Profile{
+		ProfileId: "prof-missing-proxy",
+		ProxyId:   "deleted-proxy-123",
+	}
+	mgr.ApplyDefaults(profile)
+	if profile.ProxyId != "deleted-proxy-123" {
+		t.Fatalf("expected missing ProxyId to remain intact instead of silently falling back to direct, got %q", profile.ProxyId)
 	}
 }
 

@@ -164,7 +164,7 @@ export function LicensesPage() {
             <td>{formatDate(item.issued_at)}<br /><span className="muted">至 {formatDate(item.expires_at)}</span></td>
             <td><strong>{item.online_device_count ?? 0}</strong><span className="muted"> / {item.device_count}</span></td>
             <td>{formatDate(item.last_check)}</td>
-            <td><div className="row-actions"><button onClick={() => void openDetails(item)}>详情</button>{item.status === "ACTIVE" && <button className="danger-button" onClick={() => setRevokeTarget(item)}>撤销</button>}<button className="danger-button" onClick={() => setDeleteTarget(item)}>删除</button></div></td>
+            <td><div className="row-actions nowrap"><button onClick={() => void openDetails(item)}>详情</button>{item.status === "ACTIVE" && <button className="danger-button" onClick={() => setRevokeTarget(item)}>撤销</button>}<button className="danger-button" onClick={() => setDeleteTarget(item)}>删除</button></div></td>
           </tr>)}</tbody>
         </table></div>}
     </section>

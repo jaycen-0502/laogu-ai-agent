@@ -42,9 +42,7 @@ func TestBuildBrowserLaunchArgsAlwaysInjectsRuntimeFingerprintProtection(t *test
 	for _, expected := range []string{
 		"--disable-non-proxied-udp",
 		"--webrtc-ip-handling-policy=disable_non_proxied_udp",
-		"--fingerprinting-canvas-image-data-noise=0",
-		"--fingerprinting-client-rects-noise=0",
-		"--excludeSwitches=enable-automation",
+		"--disable-blink-features=AutomationControlled",
 		"--hide-crash-restore-bubble",
 		"--disable-background-networking",
 		"--js-flags=--max-old-space-size=4096",
@@ -65,22 +63,14 @@ func TestBuildBrowserLaunchArgsAlwaysInjectsRuntimeFingerprintProtection(t *test
 }
 
 func TestAppendEffectiveProxyLaunchArg(t *testing.T) {
-	tests := []struct {
-		name           string
-		effectiveProxy string
-		want           string
-	}{
-		{name: "direct", effectiveProxy: "direct://", want: "--no-proxy-server"},
-		{name: "bridge", effectiveProxy: "socks5://127.0.0.1:53030", want: "--proxy-server=socks5://127.0.0.1:53030"},
+	directArgs := appendEffectiveProxyLaunchArg([]string{"--user-data-dir=profile"}, "direct://")
+	if len(directArgs) != 2 || directArgs[1] != "--no-proxy-server" {
+		t.Fatalf("directArgs = %#v, want '--no-proxy-server'", directArgs)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			args := appendEffectiveProxyLaunchArg([]string{"--user-data-dir=profile"}, tt.effectiveProxy)
-			if len(args) != 2 || args[1] != tt.want {
-				t.Fatalf("args = %#v, want proxy argument %q", args, tt.want)
-			}
-		})
+	bridgeArgs := appendEffectiveProxyLaunchArg([]string{"--user-data-dir=profile"}, "socks5://127.0.0.1:53030")
+	if len(bridgeArgs) != 3 || bridgeArgs[1] != "--proxy-server=socks5://127.0.0.1:53030" || bridgeArgs[2] != "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" {
+		t.Fatalf("bridgeArgs = %#v, want proxy and host-resolver-rules", bridgeArgs)
 	}
 }
 

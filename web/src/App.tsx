@@ -39,7 +39,7 @@ const menu = [
   ["/ai/writing", "AI 话术", ["ADMIN", "OWNER", "MEMBER"]],
   ["/ai/tasks", "AI 任务", ["ADMIN", "OWNER", "MEMBER"]],
   ["/control-center", "统一控制中心", ["ADMIN", "OWNER", "MEMBER"]],
-  ["/ai-routing", "AI 通道与模型", ["ADMIN", "OWNER", "MEMBER"]],
+  ["/ai-routing", "AI 通道与模型", ["ADMIN"]],
   ["/ops", "运维监控", ["ADMIN"]],
   ["/releases", "客户端版本", ["ADMIN"]],
   ["/licenses", "远程授权", ["ADMIN"]],
@@ -260,7 +260,7 @@ export default function App() {
         <Route path="telegram-translation" element={<Suspense fallback={<div className="loading">正在加载 Telegram 翻译…</div>}><TelegramTranslationPage /></Suspense>} />
         <Route path="proxy-nodes" element={<Suspense fallback={<div className="loading">正在加载代理节点工具…</div>}><ProxyNodesPage /></Suspense>} />
         <Route path="ai-providers" element={<Suspense fallback={<div className="loading">正在加载 AI 服务商…</div>}><AIProvidersPage user={user!} /></Suspense>} />
-        <Route path="ai-routing" element={<Suspense fallback={<div className="loading">正在加载 AI 通道与模型…</div>}><AIRoutingPage user={user!} /></Suspense>} />
+        <Route path="ai-routing" element={user?.role === "ADMIN" ? <Suspense fallback={<div className="loading">正在加载 AI 通道与模型…</div>}><AIRoutingPage user={user!} /></Suspense> : <Navigate to="/dashboard" replace />} />
         <Route index element={<Navigate to="/dashboard" replace />} />
         <Route path="dashboard" element={<DashboardPage />} />
         <Route path="scripts" element={<Suspense fallback={<div className="loading">正在加载脚本中心…</div>}><ScriptsPage user={user!} /></Suspense>} />

@@ -1,3 +1,4 @@
+/* cache-bust: 20261013-2104-refresh */
 :root {
   font-family: Inter, "Microsoft YaHei UI", system-ui, sans-serif;
   color: #17202a;
@@ -9,7 +10,7 @@
 }
 body {
   margin: 0;
-  min-width: 1180px;
+  min-width: 0;
   min-height: 100vh;
 }
 button,
@@ -26,6 +27,24 @@ input {
   min-height: 36px;
   padding: 0 11px;
   background: #fff;
+}
+input[type="checkbox"],
+input[type="radio"] {
+  min-height: auto;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  accent-color: #0f766e;
+}
+.checkbox-inline {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.row-actions.nowrap {
+  flex-wrap: nowrap;
 }
 button {
   cursor: pointer;
@@ -2299,6 +2318,7 @@ th {
   background: #f8fafc;
   font-size: 12px;
   letter-spacing: 0;
+  white-space: nowrap;
 }
 
 th,
@@ -2314,6 +2334,7 @@ tbody tr:hover {
 .state,
 .role-badge {
   border-radius: 6px;
+  white-space: nowrap;
 }
 
 .state-online,
@@ -2329,12 +2350,18 @@ tbody tr:hover {
 
 .state-failed,
 .state-error,
-.state-disabled {
+.state-disabled,
+.state-expired,
+.state-revoked,
+.state-denied {
   color: #b91c1c;
   background: #fef2f2;
 }
 
 .state-offline,
+.state-stopped,
+.state-stopping,
+.state-starting,
 .state-unknown,
 .state-timeout,
 .state-not_logged_in,
@@ -2457,7 +2484,7 @@ tbody tr:hover {
   color: #64748b;
 }
 
-@media (max-width: 1180px) {
+@media (max-width: 1024px) {
   .app-shell {
     display: block;
   }

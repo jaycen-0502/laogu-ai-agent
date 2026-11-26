@@ -114,7 +114,18 @@ class ServerClient:
         self.websocket_factory = websocket_factory
         self.credentials = credential_store.load()
         self.device_id = str(self.credentials.get("device_id") or current_device_id())
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = self._build_default_opener()
+
+    @classmethod
+    def _build_default_opener(cls) -> urllib.request.OpenerDirector:
+        """默认优先走本地系统代理 (V2RayN / 127.0.0.1:10809)"""
+        proxies = urllib.request.getproxies()
+        if not proxies or not any(k in proxies for k in ("http", "https", "all")):
+            proxies = {
+                "http": "http://127.0.0.1:10809",
+                "https": "http://127.0.0.1:10809",
+            }
+        return urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
 
     @property
     def agent_id(self) -> str:
@@ -220,6 +231,22 @@ class ServerClient:
             {"agent_id": self.agent_id, "status": status, "result": result, "error": error},
         )
 
+    def list_ai_models(self) -> list[dict[str, Any]]:
+        response = self._agent_request("GET", "/api/agent/ai/models", None)
+        items = response.get("data", [])
+        return items if isinstance(items, list) else []
+
+    def generate_ai_text(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._agent_request("POST", "/api/agent/ai/generate", payload)
+
+    def list_personas(self) -> list[dict[str, Any]]:
+        response = self._agent_request("GET", "/api/x/personas", None)
+        items = response.get("data", [])
+        return items if isinstance(items, list) else []
+
+    def upsert_persona(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._agent_request("POST", "/api/x/personas", payload)
+
     def run_command_socket(self, handler, *, timeout_seconds: int = 3, stop_event=None, on_connected=None) -> int:
         """Receive and complete commands over WebSocket; raise to allow HTTP fallback."""
         token = self.credentials.get("agent_token", "")
@@ -305,9 +332,10 @@ class ServerClient:
             detail = exc.read().decode("utf-8", errors="replace")
             raise ServerClientError(f"Server returned HTTP {exc.code}: {detail[:300]}", status_code=exc.code) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            # 若直连通道发生超时或受阻，自动回退尝试系统代理通路
+            # 默认系统代理通路受阻或超时，自动切换直连网络尝试容灾连接
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with direct_opener.open(request, timeout=self.timeout_seconds) as response:
                     payload = response.read(2 * 1024 * 1024 + 1)
             except urllib.error.HTTPError as fallback_http_err:
                 detail = fallback_http_err.read().decode("utf-8", errors="replace")
@@ -340,9 +368,10 @@ class ServerClient:
             detail = exc.read().decode("utf-8", errors="replace")
             raise ServerClientError(f"Server returned HTTP {exc.code}: {detail[:300]}", status_code=exc.code) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            # 直连通道受阻或超时，自动切换系统代理通路尝试容灾连接
+            # 默认系统代理通路受阻或超时，自动切换直连网络尝试容灾连接
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with direct_opener.open(request, timeout=self.timeout_seconds) as response:
                     raw = response.read().decode("utf-8")
             except urllib.error.HTTPError as fallback_http_err:
                 detail = fallback_http_err.read().decode("utf-8", errors="replace")

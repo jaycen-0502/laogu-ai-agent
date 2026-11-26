@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { apiClient, ApiError, uploadAppRelease } from "../api/client";
-import type { AppReleaseItem, User } from "../types";
+import type { AgentVersionStat, AppReleaseItem, User } from "../types";
 
 const errorText = (value: unknown) =>
   value instanceof ApiError ? value.message : "请求失败，请稍后重试";
@@ -16,10 +16,12 @@ const formatSize = (bytes: number) => {
 
 export function ReleasesPage({ user }: { user: User }) {
   const [items, setItems] = useState<AppReleaseItem[]>([]);
+  const [agentVersions, setAgentVersions] = useState<AgentVersionStat[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
+  const [togglingVersion, setTogglingVersion] = useState<string>("");
 
   // 发布表单状态
   const [version, setVersion] = useState("");
@@ -38,10 +40,11 @@ export function ReleasesPage({ user }: { user: User }) {
   const load = async () => {
     setRefreshing(true);
     try {
-      const res = await apiClient<{ items: AppReleaseItem[]; total: number }>(
+      const res = await apiClient<{ items: AppReleaseItem[]; total: number; agent_versions?: AgentVersionStat[] }>(
         "/admin/releases"
       );
       setItems(res.items || []);
+      setAgentVersions(res.agent_versions || []);
       setError("");
     } catch (exc) {
       setError(errorText(exc));
@@ -141,6 +144,26 @@ export function ReleasesPage({ user }: { user: User }) {
     }
   };
 
+  const toggleReleaseActive = async (item: AppReleaseItem) => {
+    const key = `${item.version}-${item.channel}`;
+    setTogglingVersion(key);
+    setError("");
+    setSuccessMsg("");
+    try {
+      const query = new URLSearchParams({ channel: item.channel });
+      const res = await apiClient<{ ok: boolean; version: string; channel: string; is_active: boolean }>(
+        `/admin/releases/${encodeURIComponent(item.version)}/toggle?${query.toString()}`,
+        { method: "POST" }
+      );
+      setSuccessMsg(`版本 v${res.version} (${res.channel}) 已${res.is_active ? "启用下发" : "停用下发"}`);
+      await load();
+    } catch (exc) {
+      setError(errorText(exc));
+    } finally {
+      setTogglingVersion("");
+    }
+  };
+
   if (user.role !== "ADMIN") {
     return (
       <div className="alert error">
@@ -189,18 +212,30 @@ export function ReleasesPage({ user }: { user: User }) {
         </div>
       </div>
 
+      {agentVersions.length > 0 && (
+        <div className="control-stat-strip" style={{ marginBottom: "18px" }}>
+          <span>运行端版本分布：</span>
+          {agentVersions.map((entry) => (
+            <span key={entry.version}>
+              <strong className="mono">v{entry.version}</strong> {entry.online}/{entry.total} 在线
+            </span>
+          ))}
+        </div>
+      )}
+
       <div className="grid-2" style={{ marginBottom: "24px" }}>
         {/* 发布新版本 */}
         <section className="panel">
           <h2>发布客户端新版本</h2>
           <form onSubmit={handlePublish}>
-            <div style={{ display: "flex", gap: "12px", marginBottom: "12px" }}>
-              <div style={{ flex: 1 }}>
+            <div style={{ display: "flex", gap: "12px", marginBottom: "12px", flexWrap: "wrap" }}>
+              <div style={{ flex: 1, minWidth: "180px" }}>
                 <label className="muted" style={{ display: "block", marginBottom: "4px" }}>
                   版本号 *
                 </label>
                 <input
                   type="text"
+                  style={{ width: "100%" }}
                   placeholder="例如 0.21.91"
                   value={version}
                   onChange={(e) => setVersion(e.target.value)}
@@ -208,11 +243,12 @@ export function ReleasesPage({ user }: { user: User }) {
                   required
                 />
               </div>
-              <div style={{ width: "120px" }}>
+              <div style={{ width: "185px" }}>
                 <label className="muted" style={{ display: "block", marginBottom: "4px" }}>
                   发布渠道
                 </label>
                 <select
+                  style={{ width: "100%" }}
                   value={channel}
                   onChange={(e) => setChannel(e.target.value)}
                   disabled={uploading}
@@ -224,7 +260,7 @@ export function ReleasesPage({ user }: { user: User }) {
             </div>
 
             <div style={{ marginBottom: "12px" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
+              <label className="checkbox-inline">
                 <input
                   type="checkbox"
                   checked={isMandatory}
@@ -315,6 +351,7 @@ export function ReleasesPage({ user }: { user: User }) {
                 <tr>
                   <th>版本号</th>
                   <th>渠道</th>
+                  <th>下发状态</th>
                   <th>安装包体积</th>
                   <th>更新说明</th>
                   <th>发布时间</th>
@@ -343,6 +380,11 @@ export function ReleasesPage({ user }: { user: User }) {
                       )}
                     </td>
                     <td>{item.channel}</td>
+                    <td>
+                      <span className={`state ${item.is_active ? "state-active" : "state-disabled"}`}>
+                        {item.is_active ? "已启用" : "已停用"}
+                      </span>
+                    </td>
                     <td>{formatSize(item.file_size)}</td>
                     <td style={{ maxWidth: "240px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={item.release_notes}>
                       {item.release_notes || "—"}
@@ -364,7 +406,15 @@ export function ReleasesPage({ user }: { user: User }) {
                       )}
                     </td>
                     <td style={{ textAlign: "right" }}>
-                      <div style={{ display: "inline-flex", gap: "8px", justifyContent: "flex-end" }}>
+                      <div style={{ display: "inline-flex", gap: "8px", justifyContent: "flex-end", whiteSpace: "nowrap" }}>
+                        <button
+                          type="button"
+                          disabled={togglingVersion === `${item.version}-${item.channel}`}
+                          style={{ padding: "4px 8px", fontSize: "12px" }}
+                          onClick={() => void toggleReleaseActive(item)}
+                        >
+                          {togglingVersion === `${item.version}-${item.channel}` ? "处理中…" : item.is_active ? "停用" : "启用"}
+                        </button>
                         {item.file_exists && item.download_url && (
                           <a
                             href={item.download_url}

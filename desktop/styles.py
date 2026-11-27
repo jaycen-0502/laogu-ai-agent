@@ -168,8 +168,8 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { width: 0; background: transparent; }
 
 /* Panels and hierarchy */
-QFrame#overviewPanel, QFrame#actionPanel, QFrame#toolsPanel, QFrame#chatLogPanel, QFrame#runtimePanel {
-    background: #FFFFFF; border: 1px solid #DDE4EE; border-radius: 9px;
+QFrame#overviewPanel, QFrame#actionPanel, QFrame#toolsPanel, QFrame#chatLogPanel, QFrame#chatCard, QFrame#runtimePanel {
+    background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 10px;
 }
 QFrame#metricCard {
     background: #FAFBFD; border: 1px solid #E4E9F1;

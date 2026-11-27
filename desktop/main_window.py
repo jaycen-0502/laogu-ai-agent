@@ -25,7 +25,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
-    QGraphicsDropShadowEffect,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -3867,6 +3866,8 @@ class TelegramConfigDialog(QDialog):
     def __init__(self, controller: Any, parent: QWidget | None = None):
         super().__init__(parent)
         self.controller = controller
+        self._workers: set[FunctionWorker] = set()
+        self._closed = False
         self.setWindowTitle("Telegram 机器人通知设置")
         self.setModal(True)
         self.setMinimumWidth(560)
@@ -4034,6 +4035,60 @@ class TelegramConfigDialog(QDialog):
 
         shell.addWidget(footer)
 
+    def showEvent(self, event) -> None:
+        self._shown_once = True
+        super().showEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._closed = True
+        super().closeEvent(event)
+
+    def _is_dialog_alive(self) -> bool:
+        if getattr(self, "_closed", False):
+            return False
+        try:
+            if getattr(self, "_shown_once", False) and not self.isVisible():
+                return False
+        except RuntimeError:
+            return False
+        return True
+
+    def done(self, result: int) -> None:
+        self._closed = True
+        for worker in tuple(getattr(self, "_workers", ())):
+            for sig in (worker.signals.finished, worker.signals.error, worker.signals.done):
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+        if hasattr(self, "_workers"):
+            self._workers.clear()
+        super().done(result)
+
+    def _start_async_task(
+        self,
+        fn: Callable[[], Any],
+        on_finished: Callable[[Any], None],
+        on_error: Callable[[str], None],
+    ) -> None:
+        worker = FunctionWorker(fn)
+        self._workers.add(worker)
+
+        def _handle_finished(result: Any) -> None:
+            if not self._is_dialog_alive():
+                return
+            on_finished(result)
+
+        def _handle_error(err: str) -> None:
+            if not self._is_dialog_alive():
+                return
+            on_error(err)
+
+        worker.signals.finished.connect(_handle_finished)
+        worker.signals.error.connect(_handle_error)
+        worker.signals.done.connect(lambda: self._workers.discard(worker))
+        QThreadPool.globalInstance().start(worker)
+
     def _auto_detect_chat_id(self):
         use_custom = self.bot_mode_combo.currentData() == "custom"
         token = self.bot_token_input.text().strip()
@@ -4043,58 +4098,59 @@ class TelegramConfigDialog(QDialog):
         self.auto_detect_btn.setText("⏳ 正在探测飞机…")
         self.chat_id_status_label.setText("正在探测本机 Telegram 私人 ID 与账号信息...")
         self.chat_id_status_label.setStyleSheet("color: #0EA5E9; font-size: 11px;")
-        QApplication.processEvents()
 
-        try:
-            res = self.controller.auto_detect_telegram_chat_id(
+        def _apply_result(res: dict[str, Any]) -> None:
+            self.auto_detect_btn.setEnabled(True)
+            self.auto_detect_btn.setText("⚡ 自动获取本机飞机ID")
+
+            if isinstance(res, dict) and res.get("success"):
+                cid = str(res.get("chat_id") or "")
+                self.chat_id_input.setText(cid)
+                if not self.proxy_input.text().strip() and res.get("proxy_used"):
+                    self.proxy_input.setText(str(res["proxy_used"]))
+                disp = res.get("display_title") or res.get("name") or cid
+                self.chat_id_status_label.setText(f"✅ 已成功识别并绑定：{disp} (ID: {cid})")
+                self.chat_id_status_label.setStyleSheet("color: #10B981; font-size: 11px; font-weight: bold;")
+
+                # 核心联动：一键获取成功后，立即联动勾选“启用 Telegram 战报通知”并持久化保存
+                self.enabled_checkbox.setChecked(True)
+                cfg_data = {
+                    "enabled": True,
+                    "use_custom_bot": self.bot_mode_combo.currentData() == "custom",
+                    "bot_token": self.bot_token_input.text().strip(),
+                    "chat_id": cid,
+                    "proxy_url": self.proxy_input.text().strip(),
+                    "notify_on_account_finish": self.notify_on_finish_cb.isChecked(),
+                    "notify_on_all_finish": True,
+                    "notify_on_risk_alert": self.notify_on_risk_alert_cb.isChecked(),
+                }
+                if hasattr(self.controller, "save_telegram_config"):
+                    self.controller.save_telegram_config(cfg_data)
+
+                QMessageBox.information(
+                    self,
+                    "获取成功并已启用",
+                    f"已成功获取并填入您的 Telegram 私人 ID，战报通知已自动勾选启用！\n\n"
+                    f"👤 账号身份：{disp}\n"
+                    f"🆔 私人 ID：{cid}\n\n"
+                    f"✅ 战报通知：已默认勾选启用 · 自动保存生效！\n"
+                    f"您可以直接点击左下方【🔔 发送测试消息】进行联调验证。"
+                )
+            else:
+                self.chat_id_status_label.setText("❌ 未能自动获取，请参阅提示指引")
+                self.chat_id_status_label.setStyleSheet("color: #EF4444; font-size: 11px;")
+                msg = (res.get("message") if isinstance(res, dict) else "") or "未能探测到有效的 Telegram 私人 ID"
+                QMessageBox.information(self, "获取指引", msg)
+
+        self._start_async_task(
+            lambda: self.controller.auto_detect_telegram_chat_id(
                 bot_token=token,
                 proxy_url=proxy,
                 use_custom=use_custom,
-            )
-        except Exception as exc:
-            res = {"success": False, "message": f"探测发生异常: {exc}"}
-
-        self.auto_detect_btn.setEnabled(True)
-        self.auto_detect_btn.setText("⚡ 自动获取本机飞机ID")
-
-        if res.get("success"):
-            cid = str(res.get("chat_id") or "")
-            self.chat_id_input.setText(cid)
-            if not self.proxy_input.text().strip() and res.get("proxy_used"):
-                self.proxy_input.setText(str(res["proxy_used"]))
-            disp = res.get("display_title") or res.get("name") or cid
-            self.chat_id_status_label.setText(f"✅ 已成功识别并绑定：{disp} (ID: {cid})")
-            self.chat_id_status_label.setStyleSheet("color: #10B981; font-size: 11px; font-weight: bold;")
-
-            # 核心联动：一键获取成功后，立即联动勾选“启用 Telegram 战报通知”并持久化保存
-            self.enabled_checkbox.setChecked(True)
-            cfg_data = {
-                "enabled": True,
-                "use_custom_bot": self.bot_mode_combo.currentData() == "custom",
-                "bot_token": self.bot_token_input.text().strip(),
-                "chat_id": cid,
-                "proxy_url": self.proxy_input.text().strip(),
-                "notify_on_account_finish": self.notify_on_finish_cb.isChecked(),
-                "notify_on_all_finish": True,
-                "notify_on_risk_alert": self.notify_on_risk_alert_cb.isChecked(),
-            }
-            if hasattr(self.controller, "save_telegram_config"):
-                self.controller.save_telegram_config(cfg_data)
-
-            QMessageBox.information(
-                self,
-                "获取成功并已启用",
-                f"已成功获取并填入您的 Telegram 私人 ID，战报通知已自动勾选启用！\n\n"
-                f"👤 账号身份：{disp}\n"
-                f"🆔 私人 ID：{cid}\n\n"
-                f"✅ 战报通知：已默认勾选启用 · 自动保存生效！\n"
-                f"您可以直接点击左下方【🔔 发送测试消息】进行联调验证。"
-            )
-        else:
-            self.chat_id_status_label.setText("❌ 未能自动获取，请参阅提示指引")
-            self.chat_id_status_label.setStyleSheet("color: #EF4444; font-size: 11px;")
-            msg = res.get("message") or "未能探测到有效的 Telegram 私人 ID"
-            QMessageBox.information(self, "获取指引", msg)
+            ),
+            _apply_result,
+            lambda err: _apply_result({"success": False, "message": f"探测发生异常: {err}"}),
+        )
 
     def _send_test(self):
         chat_id = self.chat_id_input.text().strip()
@@ -4107,21 +4163,26 @@ class TelegramConfigDialog(QDialog):
 
         self.test_button.setEnabled(False)
         self.test_button.setText("正在发送…")
-        QApplication.processEvents()
 
-        ok, msg = self.controller.send_telegram_test_message(
-            chat_id=chat_id,
-            bot_token=token,
-            proxy_url=proxy,
-            use_custom=use_custom,
+        def _apply_test_result(result: tuple[bool, str]) -> None:
+            self.test_button.setEnabled(True)
+            self.test_button.setText("🔔 发送测试消息")
+            ok, msg = result
+            if ok:
+                QMessageBox.information(self, "成功", "测试消息已成功送达您的 Telegram！请检查手机。")
+            else:
+                QMessageBox.warning(self, "发送失败", f"消息推送失败：\n\n{msg}")
+
+        self._start_async_task(
+            lambda: self.controller.send_telegram_test_message(
+                chat_id=chat_id,
+                bot_token=token,
+                proxy_url=proxy,
+                use_custom=use_custom,
+            ),
+            _apply_test_result,
+            lambda err: _apply_test_result((False, f"发送发生异常: {err}")),
         )
-        self.test_button.setEnabled(True)
-        self.test_button.setText("🔔 发送测试消息")
-
-        if ok:
-            QMessageBox.information(self, "成功", "测试消息已成功送达您的 Telegram！请检查手机。")
-        else:
-            QMessageBox.warning(self, "发送失败", f"消息推送失败：\n\n{msg}")
 
     def _save(self):
         chat_id = self.chat_id_input.text().strip()
@@ -4327,6 +4388,13 @@ class AccountCardWidget(QFrame):
         self.profile_id = record.profile_id
         self.profile_name = record.profile_name or record.profile_id
         self._on_select = on_select
+        self._on_run = on_run
+        self._on_stop = on_stop
+        self._on_cancel_schedule = on_cancel_schedule
+        self._on_run_now = on_run_now
+        self._active_run_cb: Callable[[str], None] = on_run
+        self._active_stop_cb: Callable[[str], None] = on_stop
+
         self.setObjectName("accountCard")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
@@ -4337,15 +4405,6 @@ class AccountCardWidget(QFrame):
         top_row = QHBoxLayout()
         top_row.setSpacing(10)
 
-        auto_running = bool(getattr(record, "automation_running", False))
-        running = bool(record.runtime_running and record.runtime_debug_ready) or auto_running
-        sched_mode = str(getattr(record, "schedule_mode", "") or "smart")
-        sched_status = str(getattr(record, "schedule_status", "") or "")
-        sched_next = str(getattr(record, "schedule_next_run", "") or "")
-        sched_type = str(getattr(record, "schedule_type", "") or "once")
-        is_scheduled_waiting = (sched_mode == "scheduled" and sched_status in {"WAITING_SCHEDULE", "DELAYED_PROFILE_BUSY"})
-        is_triggering = (sched_mode == "scheduled" and sched_status == "TRIGGERING")
-
         self.checkbox = QCheckBox()
         self.checkbox.setObjectName("accountCheckbox")
         self.checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -4354,25 +4413,143 @@ class AccountCardWidget(QFrame):
             self.checkbox.toggled.connect(lambda checked: on_toggle_select(self.profile_id, checked))
         top_row.addWidget(self.checkbox)
 
-        dot = QLabel("●")
-        if auto_running:
-            dot.setObjectName("onlineDot")
-            dot.setToolTip("自动化正在运行中")
-        elif is_triggering or is_scheduled_waiting:
-            dot.setObjectName("scheduleDot")
-            dot.setToolTip(f"定时任务排期中 (预计执行: {sched_next or '到点自动运行'})")
-        elif running:
-            dot.setObjectName("onlineDot")
-            dot.setToolTip("浏览器运行中")
-        else:
-            dot.setObjectName("offlineDot")
-            dot.setToolTip("浏览器已停止")
-        top_row.addWidget(dot)
+        self.dot_label = QLabel("●")
+        self.dot_label.setObjectName("offlineDot")
+        top_row.addWidget(self.dot_label)
 
         info = QVBoxLayout()
         info.setSpacing(2)
-        name = QLabel(self.profile_name)
-        name.setObjectName("accountName")
+
+        self.name_label = QLabel(self.profile_name)
+        self.name_label.setObjectName("accountName")
+
+        self.proxy_badge_label = QLabel()
+        self.proxy_badge_label.setObjectName("accountProxyTag")
+        self.proxy_badge_label.setStyleSheet("""
+            QLabel#accountProxyTag {
+                background: #F0F9FF;
+                color: #0284C7;
+                font-size: 11px;
+                font-weight: 600;
+                padding: 1px 7px;
+                border-radius: 4px;
+                border: 1px solid #BAE6FD;
+            }
+        """)
+        self.proxy_badge_label.hide()
+
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        name_row.addWidget(self.name_label)
+        name_row.addWidget(self.proxy_badge_label)
+        name_row.addStretch(1)
+
+        self.sub_info_label = QLabel()
+        self.sub_info_label.setObjectName("accountHandle")
+
+        info.addLayout(name_row)
+        info.addWidget(self.sub_info_label)
+        top_row.addLayout(info, 1)
+
+        self.state_tag_label = QLabel()
+        self.state_tag_label.setObjectName("tagStopped")
+        top_row.addWidget(self.state_tag_label)
+
+        self.run_btn = QPushButton("运行")
+        self.run_btn.setObjectName("miniRunButton")
+        self.run_btn.setIcon(line_icon("play", "#059669", 15))
+        self.run_btn.setMinimumHeight(28)
+        self.run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.run_btn.clicked.connect(self._handle_run_clicked)
+        top_row.addWidget(self.run_btn)
+
+        self.stop_btn = QPushButton("停止")
+        self.stop_btn.setObjectName("miniStopButton")
+        self.stop_btn.setIcon(line_icon("stop", "#DC2626", 15))
+        self.stop_btn.setMinimumHeight(28)
+        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_btn.clicked.connect(self._handle_stop_clicked)
+        top_row.addWidget(self.stop_btn)
+
+        self.config_btn = QPushButton("配置")
+        self.config_btn.setObjectName("miniConfigButton")
+        self.config_btn.setIcon(line_icon("settings", "#475569", 15))
+        self.config_btn.setMinimumHeight(28)
+        self.config_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.config_btn.clicked.connect(lambda checked=False: on_config(self.profile_id))
+        top_row.addWidget(self.config_btn)
+
+        self.delete_btn: QPushButton | None = None
+        if on_delete is not None:
+            self.delete_btn = QPushButton("删除")
+            self.delete_btn.setObjectName("miniDeleteButton")
+            self.delete_btn.setIcon(line_icon("trash", "#DC2626", 15))
+            self.delete_btn.setMinimumHeight(28)
+            self.delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.delete_btn.clicked.connect(lambda checked=False: on_delete(self.profile_id))
+            top_row.addWidget(self.delete_btn)
+
+        main_layout.addLayout(top_row)
+
+        bottom_row = QHBoxLayout()
+        self.metrics_label = QLabel()
+        self.metrics_label.setObjectName("accountStats")
+        bottom_row.addWidget(self.metrics_label)
+        bottom_row.addStretch(1)
+        main_layout.addLayout(bottom_row)
+
+        self.update_data(record, stats)
+
+    def _handle_run_clicked(self, _checked: bool = False) -> None:
+        self._active_run_cb(self.profile_id)
+
+    def _handle_stop_clicked(self, _checked: bool = False) -> None:
+        self._active_stop_cb(self.profile_id)
+
+    def _sync_widget(
+        self,
+        widget: QLabel,
+        *,
+        text: str | None = None,
+        tooltip: str | None = None,
+        object_name: str | None = None,
+    ) -> None:
+        """Update label fields only when text, tooltip, or objectName actually changed."""
+        if text is not None and widget.text() != text:
+            widget.setText(text)
+        if tooltip is not None and widget.toolTip() != tooltip:
+            widget.setToolTip(tooltip)
+        if object_name is not None and widget.objectName() != object_name:
+            widget.setObjectName(object_name)
+            self.style().unpolish(widget)
+            self.style().polish(widget)
+
+    def update_data(self, record: AccountRow, stats: dict[str, Any] | None) -> None:
+        """Refresh card state in-place without destroying or rebuilding child widgets."""
+        self.profile_name = record.profile_name or record.profile_id
+        auto_running = bool(getattr(record, "automation_running", False))
+        running = bool(record.runtime_running and record.runtime_debug_ready) or auto_running
+        sched_mode = str(getattr(record, "schedule_mode", "") or "smart")
+        sched_status = str(getattr(record, "schedule_status", "") or "")
+        sched_next = str(getattr(record, "schedule_next_run", "") or "")
+        sched_type = str(getattr(record, "schedule_type", "") or "once")
+        is_scheduled_waiting = (
+            sched_mode == "scheduled"
+            and sched_status in {"WAITING_SCHEDULE", "DELAYED_PROFILE_BUSY"}
+        )
+        is_triggering = (sched_mode == "scheduled" and sched_status == "TRIGGERING")
+
+        if auto_running:
+            dot_obj, dot_tip = "onlineDot", "自动化正在运行中"
+        elif is_triggering or is_scheduled_waiting:
+            dot_obj = "scheduleDot"
+            dot_tip = f"定时任务排期中 (预计执行: {sched_next or '到点自动运行'})"
+        elif running:
+            dot_obj, dot_tip = "onlineDot", "浏览器运行中"
+        else:
+            dot_obj, dot_tip = "offlineDot", "浏览器已停止"
+        self._sync_widget(self.dot_label, tooltip=dot_tip, object_name=dot_obj)
+        self._sync_widget(self.name_label, text=self.profile_name)
 
         handle_str = record.x_username if record.x_username and record.x_username != "-" else "未绑定 X 账号"
         login_labels = {
@@ -4386,27 +4563,15 @@ class AccountCardWidget(QFrame):
         proxy_label = record.proxy_name or record.proxy_id
         proxy_endpoint = ":".join(part for part in (record.proxy_host, record.proxy_port) if part)
 
-        name_row = QHBoxLayout()
-        name_row.setSpacing(8)
-        name_row.addWidget(name)
         if proxy_label:
-            proxy_badge = QLabel(f"🌐 代理: {proxy_label}")
-            proxy_badge.setObjectName("accountProxyTag")
-            proxy_badge.setStyleSheet("""
-                QLabel#accountProxyTag {
-                    background: #F0F9FF;
-                    color: #0284C7;
-                    font-size: 11px;
-                    font-weight: 600;
-                    padding: 1px 7px;
-                    border-radius: 4px;
-                    border: 1px solid #BAE6FD;
-                }
-            """)
-            if proxy_endpoint:
-                proxy_badge.setToolTip(f"代理端点: {proxy_endpoint}")
-            name_row.addWidget(proxy_badge)
-        name_row.addStretch(1)
+            badge_text = f"🌐 代理: {proxy_label}"
+            badge_tip = f"代理端点: {proxy_endpoint}" if proxy_endpoint else ""
+            self._sync_widget(self.proxy_badge_label, text=badge_text, tooltip=badge_tip)
+            if not self.proxy_badge_label.isVisible():
+                self.proxy_badge_label.show()
+        else:
+            if self.proxy_badge_label.isVisible():
+                self.proxy_badge_label.hide()
 
         proxy_text = ""
         if proxy_endpoint and not proxy_label:
@@ -4414,16 +4579,11 @@ class AccountCardWidget(QFrame):
         elif proxy_endpoint and proxy_label:
             proxy_text = f" · ({proxy_endpoint})"
 
-        sub_info = QLabel(f"{handle_str} · {login_str}{account_id}{proxy_text}")
-        sub_info.setObjectName("accountHandle")
+        sub_info_text = f"{handle_str} · {login_str}{account_id}{proxy_text}"
         sub_info_tooltip = f"Profile ID: {record.profile_id}"
         if proxy_label:
             sub_info_tooltip += f"\n代理: {proxy_label}" + (f" ({proxy_endpoint})" if proxy_endpoint else "")
-        sub_info.setToolTip(sub_info_tooltip)
-
-        info.addLayout(name_row)
-        info.addWidget(sub_info)
-        top_row.addLayout(info, 1)
+        self._sync_widget(self.sub_info_label, text=sub_info_text, tooltip=sub_info_tooltip)
 
         if auto_running:
             state_text = "⚡ 自动化运行中"
@@ -4453,39 +4613,20 @@ class AccountCardWidget(QFrame):
             state_text = "已停止"
             state_obj = "tagStopped"
             state_tip = "档案未运行"
-
-        state = QLabel(state_text)
-        state.setObjectName(state_obj)
-        state.setToolTip(state_tip)
-        top_row.addWidget(state)
+        self._sync_widget(self.state_tag_label, text=state_text, tooltip=state_tip, object_name=state_obj)
 
         if is_scheduled_waiting or is_triggering:
-            cancel_cb = on_cancel_schedule if on_cancel_schedule is not None else on_stop
-            run_cb = on_run_now if on_run_now is not None else on_run
-            button_specs = [
-                ("立即执行", "miniRunButton", run_cb, "play", "#059669"),
-                ("取消定时", "miniStopButton", cancel_cb, "stop", "#DC2626"),
-                ("配置", "miniConfigButton", on_config, "settings", "#475569"),
-            ]
+            self._active_run_cb = self._on_run_now if self._on_run_now is not None else self._on_run
+            self._active_stop_cb = self._on_cancel_schedule if self._on_cancel_schedule is not None else self._on_stop
+            run_text, stop_text = "立即执行", "取消定时"
         else:
-            button_specs = [
-                ("运行", "miniRunButton", on_run, "play", "#059669"),
-                ("停止", "miniStopButton", on_stop, "stop", "#DC2626"),
-                ("配置", "miniConfigButton", on_config, "settings", "#475569"),
-            ]
-        if on_delete is not None:
-            button_specs.append(("删除", "miniDeleteButton", on_delete, "trash", "#DC2626"))
-
-        for text, object_name, callback, icon_name, icon_color in button_specs:
-            button = QPushButton(text)
-            button.setObjectName(object_name)
-            button.setIcon(line_icon(icon_name, icon_color, 15))
-            button.setMinimumHeight(28)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda checked=False, cb=callback, pid=self.profile_id: cb(pid))
-            top_row.addWidget(button)
-
-        main_layout.addLayout(top_row)
+            self._active_run_cb = self._on_run
+            self._active_stop_cb = self._on_stop
+            run_text, stop_text = "运行", "停止"
+        if self.run_btn.text() != run_text:
+            self.run_btn.setText(run_text)
+        if self.stop_btn.text() != stop_text:
+            self.stop_btn.setText(stop_text)
 
         account_stats = stats or {}
         own_followers = record.followers_count
@@ -4505,28 +4646,25 @@ class AccountCardWidget(QFrame):
         comments = account_stats.get("comments", 0)
         scanned_posts = account_stats.get("scanned_posts", 0)
 
-        bottom_row = QHBoxLayout()
-        stats_label = QLabel(
+        metrics_text = (
             f"数据：粉丝 {own_followers} · 关注 {own_following}  |  今日：赞 {likes} · 关 {follows} · 评 {comments} · 扫 {scanned_posts}"
         )
-        stats_label.setObjectName("accountStats")
-        bottom_row.addWidget(stats_label)
-        bottom_row.addStretch(1)
-
-        main_layout.addLayout(bottom_row)
+        self._sync_widget(self.metrics_label, text=metrics_text)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self._on_select(self.profile_id, event.modifiers())
         super().mousePressEvent(event)
 
     def set_selected(self, selected: bool) -> None:
-        self.setObjectName("accountCard_selected" if selected else "accountCard")
-        if hasattr(self, "checkbox"):
+        target_obj = "accountCard_selected" if selected else "accountCard"
+        if hasattr(self, "checkbox") and self.checkbox.isChecked() != selected:
             self.checkbox.blockSignals(True)
             self.checkbox.setChecked(selected)
             self.checkbox.blockSignals(False)
-        self.style().unpolish(self)
-        self.style().polish(self)
+        if self.objectName() != target_obj:
+            self.setObjectName(target_obj)
+            self.style().unpolish(self)
+            self.style().polish(self)
 
 
 class MiniAccountCardWidget(QFrame):
@@ -4828,12 +4966,6 @@ class MiniLogWindow(QWidget):
         self.capsule_bar.setFixedHeight(36)
         self.capsule_bar.hide()
 
-        cap_shadow = QGraphicsDropShadowEffect(self.capsule_bar)
-        cap_shadow.setBlurRadius(14)
-        cap_shadow.setColor(QColor(0, 0, 0, 40))
-        cap_shadow.setOffset(0, 3)
-        self.capsule_bar.setGraphicsEffect(cap_shadow)
-
         cap_layout = QHBoxLayout(self.capsule_bar)
         cap_layout.setContentsMargins(10, 0, 8, 0)
         cap_layout.setSpacing(8)
@@ -4869,11 +5001,6 @@ class MiniLogWindow(QWidget):
         # ----------------- 2. 完整面板 (双列矩阵 + 报警卡 + 抽屉) -----------------
         self.full_panel = QWidget(self)
         self.full_panel.setObjectName("miniFullPanel")
-        panel_shadow = QGraphicsDropShadowEffect(self.full_panel)
-        panel_shadow.setBlurRadius(16)
-        panel_shadow.setColor(QColor(0, 0, 0, 45))
-        panel_shadow.setOffset(0, 4)
-        self.full_panel.setGraphicsEffect(panel_shadow)
 
         panel_layout = QVBoxLayout(self.full_panel)
         panel_layout.setContentsMargins(12, 10, 12, 10)
@@ -5253,12 +5380,6 @@ class MiniLogWindow(QWidget):
         self._stop_card.setObjectName("miniModalCard")
         self._stop_card.setFixedWidth(380)
 
-        card_shadow = QGraphicsDropShadowEffect(self._stop_card)
-        card_shadow.setBlurRadius(24)
-        card_shadow.setColor(QColor(15, 23, 42, 110))
-        card_shadow.setOffset(0, 8)
-        self._stop_card.setGraphicsEffect(card_shadow)
-
         card_vbox = QVBoxLayout(self._stop_card)
         card_vbox.setContentsMargins(20, 18, 20, 18)
         card_vbox.setSpacing(10)
@@ -5354,7 +5475,7 @@ class MiniLogWindow(QWidget):
         is_top = (getattr(self, "_dock_edge", None) == "top")
         err_count = len(getattr(self, "_abnormal_pids", []))
 
-        # 彻底移除 QGraphicsDropShadowEffect，恢复 Windows 原生 ClearType 超清晰字体
+        # 彻底移除软阴影离屏光栅化特效，恢复 Windows 原生 ClearType 超清晰字体
         self.dock_pill.setGraphicsEffect(None)
 
         if err_count > 0:
@@ -6575,6 +6696,9 @@ class MainWindow(QMainWindow):
         self._config_dialogs: dict[str, TaskConfigDialog] = {}
         self._automation_engines_cache: list[dict[str, Any]] | None = None
         self._account_view_signature: tuple[Any, ...] | None = None
+        self._account_layout_signature: tuple[Any, ...] | None = None
+        self._account_cards_by_id: dict[str, AccountCardWidget] = {}
+        self._is_background_polling: bool = False
         self._pending_log_lines: deque[str] = deque(maxlen=200)
         self._recent_log_lines: deque[str] = deque(maxlen=20)
         self._chat_log_entries: list[dict[str, str]] = []
@@ -6591,7 +6715,7 @@ class MainWindow(QMainWindow):
         self._log_tail_offset = 0
         self._log_tail_partial = ""
         self._log_tail_timer = QTimer(self)
-        self._log_tail_timer.setInterval(700)
+        self._log_tail_timer.setInterval(1000)
         self._log_tail_timer.timeout.connect(self._poll_log_file)
         self._mini_window = MiniLogWindow()
         self._mini_window.controller = self.controller
@@ -6626,10 +6750,10 @@ class MainWindow(QMainWindow):
 
         self._statistics_timer = QTimer(self)
         self._statistics_timer.timeout.connect(self._refresh_local_statistics)
-        self._statistics_timer.start(2000)
+        self._statistics_timer.start(3000)
 
         self.auto_refresh_timer = QTimer(self)
-        self.auto_refresh_timer.setInterval(3000)
+        self.auto_refresh_timer.setInterval(4000)
         self.auto_refresh_timer.timeout.connect(self._auto_refresh_profile_snapshots)
         self.auto_refresh_timer.start()
 
@@ -6723,12 +6847,27 @@ class MainWindow(QMainWindow):
             self.configure_and_run_automation(profile_id)
 
     def _apply_drop_shadow(self, widget: QWidget) -> None:
-        """为面板组件注入柔和悬浮阴影"""
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(25)
-        shadow.setColor(QColor(0, 0, 0, 12))
-        shadow.setOffset(0, 4)
-        widget.setGraphicsEffect(shadow)
+        """改用纯 QSS 边框与色差分层，避免 Windows 多开场景下离屏软件阴影拖慢绘制"""
+        return
+
+    def _set_background_polling_mode(self, is_background: bool) -> None:
+        """前后台轮询节流切换：最小化或隐藏至迷你窗/托盘时自动降频以释放 CPU"""
+        if getattr(self, "_closing", False):
+            return
+        target = bool(is_background)
+        if getattr(self, "_is_background_polling", None) == target:
+            return
+        self._is_background_polling = target
+        if hasattr(self, "_statistics_timer"):
+            self._statistics_timer.setInterval(10000 if target else 3000)
+        if hasattr(self, "auto_refresh_timer"):
+            self.auto_refresh_timer.setInterval(10000 if target else 4000)
+        if hasattr(self, "_log_tail_timer"):
+            self._log_tail_timer.setInterval(2500 if target else 1000)
+        if not target:
+            self._refresh_local_statistics()
+            self._auto_refresh_profile_snapshots()
+            self._poll_log_file()
 
     def _auto_refresh_profile_snapshots(self) -> None:
         try:
@@ -6771,7 +6910,7 @@ class MainWindow(QMainWindow):
         if self._log_flush_scheduled:
             return
         self._log_flush_scheduled = True
-        QTimer.singleShot(80, self._flush_log_buffer)
+        QTimer.singleShot(150, self._flush_log_buffer)
 
     def _read_log_file_tail(self, *, seed: bool = False) -> None:
         """Incrementally mirror agent.log into the compact log window."""
@@ -6832,6 +6971,8 @@ class MainWindow(QMainWindow):
             return
         lines = list(self._pending_log_lines)
         self._pending_log_lines.clear()
+        if len(lines) > 200:
+            lines = lines[-200:]
         self.log_output.appendPlainText("\n".join(lines))
         if self._auto_scroll_main_log:
             self._scroll_main_log_to_latest()
@@ -7367,7 +7508,7 @@ class MainWindow(QMainWindow):
         chat_card.setStyleSheet("""
             QFrame#chatLogPanel {
                 background: #FFFFFF;
-                border: 1px solid #DDE4EE;
+                border: 1px solid #E2E8F0;
                 border-radius: 10px;
             }
         """)
@@ -7634,11 +7775,6 @@ class MainWindow(QMainWindow):
                 color: #0284C7;
             }
         """)
-        shadow = QGraphicsDropShadowEffect(self.scroll_to_bottom_btn)
-        shadow.setBlurRadius(8)
-        shadow.setColor(QColor(0, 0, 0, 50))
-        shadow.setOffset(0, 2)
-        self.scroll_to_bottom_btn.setGraphicsEffect(shadow)
         self.scroll_to_bottom_btn.clicked.connect(self._scroll_main_log_to_bottom_and_resume)
         self.scroll_to_bottom_btn.installEventFilter(self)
         self.scroll_to_bottom_btn.hide()
@@ -8084,7 +8220,15 @@ class MainWindow(QMainWindow):
                 selection_model.select(index, flag | QItemSelectionModel.SelectionFlag.Rows)
                 break
 
-    def _render_account_row(self, row: int, record: AccountRow, by_account_stats: dict[str, Any]) -> None:
+    @staticmethod
+    def _resolve_account_stats(record: AccountRow, by_account_stats: dict[str, Any]) -> dict[str, Any]:
+        account_stat: dict[str, Any] = {}
+        for key in (record.profile_id, record.x_account_id, record.x_username, record.profile_name):
+            if key and key in by_account_stats and isinstance(by_account_stats[key], dict):
+                account_stat.update(by_account_stats[key])
+        return account_stat
+
+    def _sync_row_items(self, row: int, record: AccountRow) -> None:
         values = (
             record.profile_name or "-",
             record.profile_id,
@@ -8096,14 +8240,24 @@ class MainWindow(QMainWindow):
             record.last_checked or "-",
         )
         for column, value in enumerate(values):
-            self.table.setItem(row, column, QTableWidgetItem(str(value)))
+            text = str(value)
+            existing = self.table.item(row, column)
+            if existing is None:
+                self.table.setItem(row, column, QTableWidgetItem(text))
+            elif existing.text() != text:
+                existing.setText(text)
 
-        acct_keys = [record.profile_id, record.x_account_id, record.x_username, record.profile_name]
-        account_stat = {}
-        for k in acct_keys:
-            if k and k in by_account_stats and isinstance(by_account_stats[k], dict):
-                account_stat.update(by_account_stats[k])
+    def _update_summary_label(self, total_accounts: int) -> None:
+        if not hasattr(self, "summary_label") or not self.summary_label:
+            return
+        selected_count = len(self.selected_profile_ids())
+        text = f"{total_accounts} 个账号 (已选 {selected_count})" if selected_count else f"{total_accounts} 个账号"
+        if self.summary_label.text() != text:
+            self.summary_label.setText(text)
 
+    def _render_account_row(self, row: int, record: AccountRow, by_account_stats: dict[str, Any]) -> None:
+        self._sync_row_items(row, record)
+        account_stat = self._resolve_account_stats(record, by_account_stats)
         card = AccountCardWidget(
             record,
             account_stat,
@@ -8116,6 +8270,7 @@ class MainWindow(QMainWindow):
             on_cancel_schedule=self._cancel_profile_schedule,
             on_run_now=self._run_profile_schedule_now,
         )
+        self._account_cards_by_id[record.profile_id] = card
         self.table.setCellWidget(row, 0, card)
         self.table.setRowHeight(row, 78)
 
@@ -8139,9 +8294,38 @@ class MainWindow(QMainWindow):
         if not current_mode:
             current_mode = "__ALL_FLAT__"
 
-        signature = (
-            current_mode,
-            self._group_version,
+        clusters: list[dict[str, Any]] = []
+        if current_mode == "__ALL_FLAT__":
+            displayed_records = records
+            layout_signature: tuple[Any, ...] = (
+                current_mode,
+                self._group_version,
+                tuple(record.profile_id for record in records),
+                (),
+            )
+        elif current_mode == "__ALL_GROUPED__":
+            clusters = self.controller.list_profile_groups(records) if hasattr(self.controller, "list_profile_groups") else []
+            displayed_records = [r for g in clusters for r in g.get("records", [])]
+            collapse_state = tuple((str(g.get("group_id") or ""), bool(g.get("collapsed", False))) for g in clusters)
+            layout_signature = (
+                current_mode,
+                self._group_version,
+                tuple(record.profile_id for record in displayed_records),
+                collapse_state,
+            )
+        else:
+            clusters = self.controller.list_profile_groups(records) if hasattr(self.controller, "list_profile_groups") else []
+            matching = [g for g in clusters if g.get("group_id") == current_mode]
+            displayed_records = matching[0]["records"] if matching else []
+            layout_signature = (
+                current_mode,
+                self._group_version,
+                tuple(record.profile_id for record in displayed_records),
+                (),
+            )
+
+        data_signature = (
+            layout_signature,
             tuple(
                 (
                     record.profile_id,
@@ -8155,23 +8339,69 @@ class MainWindow(QMainWindow):
                     getattr(record, "schedule_mode", ""),
                     getattr(record, "schedule_status", ""),
                     getattr(record, "schedule_next_run", ""),
+                    getattr(record, "schedule_type", ""),
                     getattr(record, "automation_running", False),
                     getattr(record, "runtime_running", False),
+                    getattr(record, "runtime_debug_ready", False),
+                    getattr(record, "proxy_name", ""),
+                    getattr(record, "proxy_id", ""),
+                    getattr(record, "proxy_host", ""),
+                    getattr(record, "proxy_port", ""),
+                    getattr(record, "followers_count", None),
+                    getattr(record, "following_count", None),
                     repr({key: by_account_stats.get(key) for key in (record.profile_id, record.x_account_id, record.x_username, record.profile_name)}),
                 )
                 for record in records
-            )
+            ),
         )
-        if signature == self._account_view_signature:
-            self.summary_label.setText(f"{len(records)} 个账号")
+        if data_signature == self._account_view_signature:
+            self._update_summary_label(len(records))
             self._update_mini_metrics()
             return
-        self._account_view_signature = signature
+        self._account_view_signature = data_signature
+
+        can_incremental = (
+            layout_signature == self._account_layout_signature
+            and len(set(r.profile_id for r in displayed_records)) == len(displayed_records)
+            and all(record.profile_id in self._account_cards_by_id for record in displayed_records)
+        )
+        if can_incremental:
+            self.table.setUpdatesEnabled(False)
+            try:
+                if current_mode == "__ALL_GROUPED__":
+                    curr_row = 0
+                    for g in clusters:
+                        gid = str(g.get("group_id") or "")
+                        curr_row += 1
+                        if gid in self._group_header_widgets and hasattr(self.controller, "get_group_rotation_status"):
+                            self._group_header_widgets[gid].update_rotation_status(
+                                self.controller.get_group_rotation_status(gid)
+                            )
+                        for record in g.get("records", []):
+                            self._sync_row_items(curr_row, record)
+                            account_stat = self._resolve_account_stats(record, by_account_stats)
+                            self._account_cards_by_id[record.profile_id].update_data(record, account_stat)
+                            curr_row += 1
+                else:
+                    for row, record in enumerate(displayed_records):
+                        self._sync_row_items(row, record)
+                        account_stat = self._resolve_account_stats(record, by_account_stats)
+                        self._account_cards_by_id[record.profile_id].update_data(record, account_stat)
+            finally:
+                self.table.setUpdatesEnabled(True)
+
+            self._update_summary_label(len(records))
+            self._update_mini_metrics()
+            return
+
+        vbar = self.table.verticalScrollBar()
+        scroll_pos = vbar.value() if vbar is not None else 0
 
         self.table.setUpdatesEnabled(False)
         self.table.blockSignals(True)
         self._group_header_widgets.clear()
         self._group_row_ranges.clear()
+        self._account_cards_by_id.clear()
 
         try:
             if current_mode == "__ALL_FLAT__":
@@ -8180,7 +8410,6 @@ class MainWindow(QMainWindow):
                     self._render_account_row(row, record, by_account_stats)
                     self.table.setRowHidden(row, False)
             elif current_mode == "__ALL_GROUPED__":
-                clusters = self.controller.list_profile_groups(records) if hasattr(self.controller, "list_profile_groups") else []
                 total_rows = sum(1 + len(g.get("records", [])) for g in clusters)
                 self.table.setRowCount(total_rows)
 
@@ -8228,18 +8457,18 @@ class MainWindow(QMainWindow):
                     self.table.setRowHeight(header_row, 44)
                     self.table.setRowHidden(header_row, False)
             else:
-                clusters = self.controller.list_profile_groups(records) if hasattr(self.controller, "list_profile_groups") else []
-                matching = [g for g in clusters if g.get("group_id") == current_mode]
-                filtered_recs = matching[0]["records"] if matching else []
-                self.table.setRowCount(len(filtered_recs))
-                for row, record in enumerate(filtered_recs):
+                self.table.setRowCount(len(displayed_records))
+                for row, record in enumerate(displayed_records):
                     self._render_account_row(row, record, by_account_stats)
                     self.table.setRowHidden(row, False)
+            self._account_layout_signature = layout_signature
         finally:
             self.table.blockSignals(False)
             self.table.setUpdatesEnabled(True)
+            if vbar is not None:
+                vbar.setValue(scroll_pos)
 
-        self.summary_label.setText(f"{len(records)} 个账号")
+        self._update_summary_label(len(records))
         self._update_mini_metrics()
         self._account_selection_changed()
 
@@ -8311,9 +8540,23 @@ class MainWindow(QMainWindow):
         self._account_view_signature = None
         self.set_accounts(self._last_account_records or (self.controller.list_accounts() if hasattr(self.controller, "list_accounts") else []))
 
+    def _sync_group_collapse_signature(self, collapsed_overrides: dict[str, bool]) -> None:
+        if not self._account_layout_signature or self._account_layout_signature[0] != "__ALL_GROUPED__":
+            return
+        mode, group_ver, pid_tuple, collapse_state = self._account_layout_signature
+        new_collapse = tuple(
+            (gid, collapsed_overrides.get(gid, is_col))
+            for gid, is_col in collapse_state
+        )
+        new_layout = (mode, group_ver, pid_tuple, new_collapse)
+        self._account_layout_signature = new_layout
+        if self._account_view_signature and len(self._account_view_signature) == 2:
+            self._account_view_signature = (new_layout, self._account_view_signature[1])
+
     def _toggle_group_collapse(self, group_id: str, collapsed: bool) -> None:
         if hasattr(self.controller, "set_group_collapsed"):
             self.controller.set_group_collapsed(group_id, collapsed)
+        self._sync_group_collapse_signature({group_id: collapsed})
         rows = self._group_row_ranges.get(group_id, [])
         self.table.setUpdatesEnabled(False)
         try:
@@ -8326,6 +8569,7 @@ class MainWindow(QMainWindow):
         all_gids = list(self._group_row_ranges.keys())
         if hasattr(self.controller, "set_all_groups_collapsed"):
             self.controller.set_all_groups_collapsed(all_gids, False)
+        self._sync_group_collapse_signature({gid: False for gid in all_gids})
         self.table.setUpdatesEnabled(False)
         try:
             for gid, rows in self._group_row_ranges.items():
@@ -8340,6 +8584,7 @@ class MainWindow(QMainWindow):
         all_gids = list(self._group_row_ranges.keys())
         if hasattr(self.controller, "set_all_groups_collapsed"):
             self.controller.set_all_groups_collapsed(all_gids, True)
+        self._sync_group_collapse_signature({gid: True for gid in all_gids})
         self.table.setUpdatesEnabled(False)
         try:
             for gid, rows in self._group_row_ranges.items():
@@ -9099,6 +9344,7 @@ class MainWindow(QMainWindow):
         else:
             self._mini_window.seed_logs(list(self._recent_log_lines)[-6:])
         self._update_mini_metrics()
+        self._set_background_polling_mode(True)
         self.hide()
         self._mini_window.show_at_bottom_right(screen.availableGeometry())
 
@@ -9107,6 +9353,7 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        self._set_background_polling_mode(False)
         self._scroll_main_log_to_bottom_and_resume()
 
     def _setup_tray_icon(self) -> None:
@@ -9142,6 +9389,7 @@ class MainWindow(QMainWindow):
     def _hide_mini_window(self) -> None:
         """隐藏监控浮窗，但不停止后台 Agent 或主窗口生命周期。"""
         self._mini_window.hide()
+        self._set_background_polling_mode(True)
         if self._tray_icon is not None:
             self._tray_icon.showMessage(
                 "老谷控制中心",
@@ -9201,16 +9449,25 @@ class MainWindow(QMainWindow):
 
         self.send_report_button.setEnabled(False)
         self.send_report_button.setText("正在推送…")
-        QApplication.processEvents()
 
-        ok, msg = self.controller.send_telegram_summary_report()
-        self.send_report_button.setEnabled(True)
-        self.send_report_button.setText("📊 推送当前战报")
+        def _safe_send() -> tuple[bool, str]:
+            try:
+                return self.controller.send_telegram_summary_report()
+            except Exception as exc:
+                return False, str(exc)
 
-        if ok:
-            QMessageBox.information(self, "推送成功", "当前大盘战报已成功推送至您的 Telegram！请在手机查收。")
-        else:
-            QMessageBox.warning(self, "推送失败", f"大盘战报推送失败: {msg}\n\n请检查网络连接或在【TG通知】中配置本地代理。")
+        def _on_report_done(result: tuple[bool, str]) -> None:
+            if getattr(self, "_closing", False):
+                return
+            self.send_report_button.setEnabled(True)
+            self.send_report_button.setText("📊 推送当前战报")
+            ok, msg = result
+            if ok:
+                QMessageBox.information(self, "推送成功", "当前大盘战报已成功推送至您的 Telegram！请在手机查收。")
+            else:
+                QMessageBox.warning(self, "推送失败", f"大盘战报推送失败: {msg}\n\n请检查网络连接或在【TG通知】中配置本地代理。")
+
+        self._run_job("推送 Telegram 战报", _safe_send, _on_report_done)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if hasattr(self, "log_output") and watched is self.log_output:
@@ -9237,8 +9494,11 @@ class MainWindow(QMainWindow):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange and not self._closing:
             if self.isMinimized():
+                self._set_background_polling_mode(True)
                 self._scroll_main_log_to_bottom_and_resume()
                 QTimer.singleShot(0, self._show_mini_window)
+            elif self.isVisible():
+                self._set_background_polling_mode(False)
 
     def _force_exit_application(self) -> None:
         """从悬浮窗或托盘一键安全完整退出整个程序"""

@@ -188,9 +188,16 @@ def test_telegram_config_dialog_auto_detect_button(qapp):
     assert hasattr(dialog, "chat_id_status_label")
     assert not dialog.enabled_checkbox.isChecked()
 
-    # 点击自动获取按钮
+    # 点击自动获取按钮（异步线程池探测，等待事件循环回调）
+    from PySide6.QtCore import QThread
+
     with patch("PySide6.QtWidgets.QMessageBox.information") as mock_info:
         dialog.auto_detect_btn.click()
+        for _ in range(40):
+            qapp.processEvents()
+            if dialog.auto_detect_btn.isEnabled() and dialog.chat_id_input.text() == "1311430580":
+                break
+            QThread.msleep(20)
         assert dialog.chat_id_input.text() == "1311430580"
         assert dialog.proxy_input.text() == "http://127.0.0.1:10809"
         assert "1311430580" in dialog.chat_id_status_label.text()

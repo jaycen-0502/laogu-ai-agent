@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, QThread
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from desktop.controller import AccountRow
-from desktop.main_window import AccountCardWidget, MainWindow, TelegramConfigDialog
+from desktop.main_window import AccountCardWidget, MainWindow, TaskConfigDialog, TelegramConfigDialog
 
 
 def _app() -> QApplication:
@@ -224,5 +224,165 @@ def test_telegram_report_and_dialog_run_off_gui_thread(monkeypatch):
         assert worker_threads[1] is not gui_thread
         assert dlg.test_button.isEnabled()
         dlg.close()
+    finally:
+        win.close()
+
+
+def test_task_config_dialog_quick_presets_drawer_and_batch_button():
+    _app()
+    dialog = TaskConfigDialog(target_ids=["p1", "p2", "p3"])
+    try:
+        # 1. Advanced risk drawer collapsed by default and toggles cleanly
+        assert dialog.advanced_risk_toggle.isChecked() is False
+        assert dialog.advanced_risk_content.isHidden() is True
+        assert "展开高级防风控参数" in dialog.advanced_risk_toggle.text()
+        dialog.advanced_risk_toggle.click()
+        assert dialog.advanced_risk_toggle.isChecked() is True
+        assert dialog.advanced_risk_content.isHidden() is False
+        assert "收起高级防风控参数" in dialog.advanced_risk_toggle.text()
+
+        # 2. Batch apply button visible when multiple profiles selected
+        assert not dialog.apply_batch_button.isHidden()
+        assert "3 个账号" in dialog.apply_batch_button.text()
+
+        # 3. Preset 1: 新号养号（稳妥防封）
+        dialog.preset_newbie_btn.click()
+        cfg1 = dialog.config()
+        assert cfg1["execution_preset"] == "safe"
+        assert cfg1["daily_task_limit"] == 15
+        assert cfg1["warmup_ramp_enabled"] is True
+        assert cfg1["allow_dm"] is False
+        assert cfg1["allow_retweet"] is False
+        assert cfg1["allow_reply"] is False
+        assert cfg1["block_video_streams"] is True
+        assert cfg1["cold_start_warmup_enabled"] is True
+        assert not dialog.preset_feedback_label.isHidden()
+
+        # 4. Preset 2: 精准必回关拓客
+        dialog.preset_followback_btn.click()
+        cfg2 = dialog.config()
+        assert cfg2["execution_preset"] == "safe"
+        assert cfg2["daily_task_limit"] == 50
+        assert cfg2["warmup_ramp_enabled"] is False
+        assert cfg2["authenticity_learning_enabled"] is True
+        assert cfg2["auto_dm_followback_enabled"] is True
+        assert cfg2["allow_dm"] is False
+
+        # 5. Preset 3: 纯私信值守
+        dialog.preset_chat_only_btn.click()
+        cfg3 = dialog.config()
+        assert cfg3["outreach_mode"] == "chat_only"
+        assert cfg3["auto_reply_inbox_enabled"] is True
+        assert cfg3["auto_dm_followback_enabled"] is True
+        assert cfg3["allow_like"] is False
+        assert cfg3["allow_follow"] is False
+
+        # Clicking batch apply marks save_only_mode
+        dialog.apply_batch_button.click()
+        assert dialog.save_only_mode is True
+    finally:
+        dialog.close()
+
+
+def test_status_filter_pills_and_search_with_incremental_refresh():
+    win = _make_window()
+    try:
+        records = [
+            _make_record("p1", automation_running=True, proxy_name="Tokyo-01"),
+            _make_record("p2", account_status="RATE_LIMITED", proxy_name="Osaka-02"),
+            _make_record("p3", proxy_name="Nagoya-03"),
+            _make_record("p4", proxy_name="Sapporo-04"),
+        ]
+        win.set_statistics({
+            "total_tasks": 10,
+            "success_tasks": 9,
+            "failed_tasks": 1,
+            "timeout_tasks": 0,
+            "by_account": {
+                "p1": {"follows": 12, "likes": 30, "dms": 4, "comments": 5},
+                "p2": {"follows": 8, "likes": 15, "dms": 2},
+                "p4": {"follows": 50, "likes": 50, "progress_pct": 100, "target_val": 50},
+            },
+        })
+        win.set_accounts(records)
+
+        assert win.status_filter_buttons["all"].text() == "全部 (4)"
+        assert win.status_filter_buttons["running"].text() == "运行中 (1)"
+        assert win.status_filter_buttons["risk"].text() == "异常/限流 (1)"
+        assert win.status_filter_buttons["done"].text() == "已达标 (1)"
+        assert win.status_filter_buttons["stopped"].text() == "已停止 (1)"
+
+        # Verify upgraded outreach overview cards + legacy compatibility
+        assert win.outreach_stat_labels["follows"].text() == "70"
+        assert win.outreach_stat_labels["likes"].text() == "95"
+        assert win.outreach_stat_labels["dms"].text() == "6"
+        assert win.outreach_stat_labels["active_accounts"].text() == "1"
+        assert not win.risk_highlight_label.isHidden()
+        assert "1" in win.risk_highlight_label.text()
+        assert win.stat_labels["total_tasks"].text() == "10"
+
+        # Status pills filter cleanly
+        win.status_filter_buttons["running"].click()
+        assert win.table.rowCount() == 1
+        assert win.table.item(0, 1).text() == "p1"
+
+        # Incremental update while filtered keeps card instance intact
+        p1_card = win.table.cellWidget(0, 0)
+        win._statistics["by_account"]["p1"]["likes"] = 33
+        win.set_accounts(records)
+        assert win.table.cellWidget(0, 0) is p1_card
+        assert "赞 33" in p1_card.metrics_label.text()
+
+        win.status_filter_buttons["risk"].click()
+        assert win.table.rowCount() == 1
+        assert win.table.item(0, 1).text() == "p2"
+
+        win.status_filter_buttons["all"].click()
+        assert win.table.rowCount() == 4
+
+        # Search input filters by @username / proxy name via debounce handler
+        win.account_search_input.setText("Osaka")
+        win._on_account_search_debounced()
+        assert win.table.rowCount() == 1
+        assert win.table.item(0, 1).text() == "p2"
+    finally:
+        win.close()
+
+
+def test_main_log_filters_by_selected_account_and_level():
+    win = _make_window()
+    try:
+        records = [_make_record("p1"), _make_record("p2")]
+        win.set_accounts(records)
+
+        win._pending_log_lines.extend([
+            "[Acct-p1] ➕ 关注成功 ✅",
+            "[Acct-p2] ⚠️ 触发风控限流 ❌",
+            "[Acct-p1] 🚨 验证码提示",
+            "普通系统心跳信息",
+        ])
+        win._flush_log_buffer()
+        assert len(win.log_output.toPlainText().splitlines()) == 4
+
+        # Filter alerts only
+        alert_idx = win.log_filter_level_combo.findData("alert")
+        win.log_filter_level_combo.setCurrentIndex(alert_idx)
+        alert_lines = win.log_output.toPlainText().splitlines()
+        assert len(alert_lines) == 2
+        assert all(("⚠️" in line or "🚨" in line or "❌" in line) for line in alert_lines)
+
+        # Filter success only
+        ok_idx = win.log_filter_level_combo.findData("success")
+        win.log_filter_level_combo.setCurrentIndex(ok_idx)
+        ok_lines = win.log_output.toPlainText().splitlines()
+        assert ok_lines == ["[Acct-p1] ➕ 关注成功 ✅"]
+
+        # Reset level and filter by selected account p1
+        win.log_filter_level_combo.setCurrentIndex(0)
+        win.table.selectRow(0)
+        win.log_filter_selected_cb.setChecked(True)
+        sel_lines = win.log_output.toPlainText().splitlines()
+        assert len(sel_lines) == 2
+        assert all("Acct-p1" in line for line in sel_lines)
     finally:
         win.close()

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QBoxLayout,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -488,8 +489,16 @@ class SmartSuffixFilter(QObject):
 class TaskConfigDialog(QDialog):
     """配置单账号或多账号自动化任务的参数对话框 - 已融入批次间隔时间控制"""
 
-    def __init__(self, initial: dict[str, Any] | None = None, parent: QWidget | None = None, engines: list[dict[str, Any]] | None = None):
+    def __init__(
+        self,
+        initial: dict[str, Any] | None = None,
+        parent: QWidget | None = None,
+        engines: list[dict[str, Any]] | None = None,
+        target_ids: list[str] | None = None,
+    ):
         super().__init__(parent)
+        self._target_ids: list[str] = [str(pid) for pid in (target_ids or []) if str(pid)]
+        self.save_only_mode: bool = False
         self.setWindowTitle("配置自动化任务")
         self.setModal(True)
         self.setMinimumSize(780, 560)
@@ -508,7 +517,78 @@ class TaskConfigDialog(QDialog):
         dialog_header_layout.setSpacing(3)
         dialog_header_layout.addWidget(QLabel("自动化任务配置", objectName="dialogTitle"))
         dialog_header_layout.addWidget(QLabel("先设置运行配置与筛选条件；互动权限和上限集中在“安全限制”。", objectName="dialogDescription"))
+        self.batch_target_banner = QLabel(
+            f"📌 当前正在批量配置 {len(self._target_ids)} 个已选账号（可直接点底部【保存并应用到已选 {len(self._target_ids)} 个账号】）"
+        )
+        self.batch_target_banner.setStyleSheet(
+            "color: #1D4ED8; background: #EFF6FF; border: 1px solid #BFDBFE; "
+            "border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600;"
+        )
+        self.batch_target_banner.setVisible(len(self._target_ids) > 1)
+        dialog_header_layout.addWidget(self.batch_target_banner)
         shell.addWidget(dialog_header)
+
+        # 顶部「一键实战预设」快捷条
+        self.quick_preset_bar = QFrame(objectName="quickPresetBar")
+        self.quick_preset_bar.setStyleSheet("""
+            QFrame#quickPresetBar {
+                background: #F8FAFC;
+                border-bottom: 1px solid #E2E8F0;
+            }
+            QPushButton#quickPresetBtn {
+                background: #FFFFFF;
+                color: #1E293B;
+                border: 1px solid #CBD5E1;
+                border-radius: 14px;
+                padding: 4px 12px;
+                font-size: 11px;
+                font-weight: 600;
+                min-height: 26px;
+            }
+            QPushButton#quickPresetBtn:hover {
+                background: #EFF6FF;
+                color: #1D4ED8;
+                border-color: #60A5FA;
+            }
+        """)
+        preset_bar_vbox = QVBoxLayout(self.quick_preset_bar)
+        preset_bar_vbox.setContentsMargins(24, 8, 24, 8)
+        preset_bar_vbox.setSpacing(4)
+
+        preset_btn_row = QHBoxLayout()
+        preset_btn_row.setSpacing(8)
+        preset_title = QLabel("⚡ 一键实战预设：")
+        preset_title.setStyleSheet("color: #334155; font-size: 12px; font-weight: 700;")
+        preset_btn_row.addWidget(preset_title)
+
+        self.preset_newbie_btn = QPushButton("🌱 新号养号（稳妥防封）")
+        self.preset_newbie_btn.setObjectName("quickPresetBtn")
+        self.preset_newbie_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preset_newbie_btn.clicked.connect(lambda: self.apply_quick_preset("newbie"))
+        preset_btn_row.addWidget(self.preset_newbie_btn)
+
+        self.preset_followback_btn = QPushButton("🎯 精准必回关拓客（主力推荐）")
+        self.preset_followback_btn.setObjectName("quickPresetBtn")
+        self.preset_followback_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preset_followback_btn.clicked.connect(lambda: self.apply_quick_preset("followback"))
+        preset_btn_row.addWidget(self.preset_followback_btn)
+
+        self.preset_chat_only_btn = QPushButton("💬 纯私信值守（零关注回聊）")
+        self.preset_chat_only_btn.setObjectName("quickPresetBtn")
+        self.preset_chat_only_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preset_chat_only_btn.clicked.connect(lambda: self.apply_quick_preset("chat_only"))
+        preset_btn_row.addWidget(self.preset_chat_only_btn)
+        preset_btn_row.addStretch(1)
+        preset_bar_vbox.addLayout(preset_btn_row)
+
+        self.preset_feedback_label = QLabel("")
+        self.preset_feedback_label.setStyleSheet(
+            "color: #047857; background: #ECFDF5; border: 1px solid #A7F3D0; "
+            "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
+        )
+        self.preset_feedback_label.setVisible(False)
+        preset_bar_vbox.addWidget(self.preset_feedback_label)
+        shell.addWidget(self.quick_preset_bar)
 
         self.config_tabs = QTabWidget(objectName="taskConfigTabs")
         run_scroll, run_form = self._scrollable_form()
@@ -1514,8 +1594,165 @@ class TaskConfigDialog(QDialog):
         self.smart_unfollow_enabled_input.toggled.connect(self.unfollow_threshold_days_input.setEnabled)
         safety_grid.addWidget(smart_unfollow_widget, 2, 2)
 
-        # Row 3: 拟人消痕
-        safety_grid.addWidget(_make_safety_label("拟人消痕"), 3, 0)
+        # Row 3: 智能收件箱自动回聊 (根据 AI 人设在 /messages 中与多位博主沟通转化)
+        safety_grid.addWidget(_make_safety_label("收件箱自动回聊"), 3, 0)
+        auto_reply_inbox_box = QWidget()
+        auto_reply_inbox_vbox = QVBoxLayout(auto_reply_inbox_box)
+        auto_reply_inbox_vbox.setContentsMargins(0, 0, 0, 0)
+        auto_reply_inbox_vbox.setSpacing(2)
+        self.auto_reply_inbox_enabled_input_tab2 = QCheckBox("💬 智能收件箱自动回聊（根据 AI 人设在 /messages 中与多位博主沟通转化）")
+        self.auto_reply_inbox_enabled_input_tab2.setChecked(bool(active.get("auto_reply_inbox_enabled", False)))
+        self.auto_reply_inbox_enabled_input_tab2.setToolTip("开启后，在批次转换或巡视时进入私信收件箱，识别博主发来的最新消息，结合 AI 角色人设自动拟人回复并推进交流。")
+        self._register_inspector_hint(self.auto_reply_inbox_enabled_input_tab2, "auto_reply_inbox")
+        auto_reply_inbox_hint = QLabel("💡 依据本地 AI 账号人设，在私信收件箱自动阅读博主回复并拟人跟进，实现无感智能转化", objectName="dialogHint")
+        auto_reply_inbox_hint.setStyleSheet("color: #0284c7; font-size: 11px;")
+        auto_reply_inbox_hint.setWordWrap(True)
+        auto_reply_inbox_vbox.addWidget(self.auto_reply_inbox_enabled_input_tab2)
+        auto_reply_inbox_vbox.addWidget(auto_reply_inbox_hint)
+        safety_grid.addWidget(auto_reply_inbox_box, 3, 1, 1, 2)
+
+        # 双向同步智能收件箱自动回聊开关
+        if hasattr(self, "auto_reply_inbox_enabled_input"):
+            self.auto_reply_inbox_enabled_input.toggled.connect(
+                lambda val: hasattr(self, "auto_reply_inbox_enabled_input_tab2") and self.auto_reply_inbox_enabled_input_tab2.isChecked() != val and self.auto_reply_inbox_enabled_input_tab2.setChecked(val)
+            )
+            self.auto_reply_inbox_enabled_input_tab2.toggled.connect(
+                lambda val: hasattr(self, "auto_reply_inbox_enabled_input") and self.auto_reply_inbox_enabled_input.isChecked() != val and self.auto_reply_inbox_enabled_input.setChecked(val)
+            )
+        if hasattr(self, "chat_inbox_enabled_input"):
+            self.chat_inbox_enabled_input.toggled.connect(
+                lambda val: hasattr(self, "auto_reply_inbox_enabled_input_tab2") and self.auto_reply_inbox_enabled_input_tab2.isChecked() != val and self.auto_reply_inbox_enabled_input_tab2.setChecked(val)
+            )
+            self.auto_reply_inbox_enabled_input_tab2.toggled.connect(
+                lambda val: hasattr(self, "chat_inbox_enabled_input") and self.chat_inbox_enabled_input.isChecked() != val and self.chat_inbox_enabled_input.setChecked(val)
+            )
+
+        # Row 4: 通知栏回关博主自动私信打招呼 (自定义话术 / AI 生成)
+        safety_grid.addWidget(_make_safety_label("回关私信打招呼"), 4, 0)
+        auto_dm_followback_box = QWidget()
+        auto_dm_followback_vbox = QVBoxLayout(auto_dm_followback_box)
+        auto_dm_followback_vbox.setContentsMargins(0, 0, 0, 0)
+        auto_dm_followback_vbox.setSpacing(4)
+        self.auto_dm_followback_enabled_input = QCheckBox("👋 回关博主自动私信打招呼（巡检通知栏，向新回关博主主动破冰）")
+        self.auto_dm_followback_enabled_input.setChecked(bool(active.get("auto_dm_followback_enabled", True)))
+        self.auto_dm_followback_enabled_input.setToolTip("开启后，自动巡视通知中心 (/notifications)；识别新回关的博主，自动发起打招呼私信。")
+        self._register_inspector_hint(self.auto_dm_followback_enabled_input, "auto_dm_followback")
+        auto_dm_followback_vbox.addWidget(self.auto_dm_followback_enabled_input)
+
+        followback_greeting_row = QHBoxLayout()
+        followback_greeting_row.setSpacing(6)
+        followback_greeting_label = QLabel("自定义招呼话术：", objectName="compactFieldLabel")
+        followback_greeting_label.setStyleSheet("font-size: 11px; color: #475569;")
+        self.custom_followback_greeting_input = QLineEdit()
+        self.custom_followback_greeting_input.setText(str(active.get("custom_followback_greeting") or ""))
+        self.custom_followback_greeting_input.setPlaceholderText("可填入自定义打招呼内容，支持 {name} 占位符；留空则由 AI 结合人设自动生成")
+        self.custom_followback_greeting_input.setStyleSheet("font-size: 11px; padding: 3px 6px; border: 1px solid #cbd5e1; border-radius: 4px;")
+        self.import_greeting_btn = QPushButton("📁 导入文本")
+        self.import_greeting_btn.setFixedHeight(24)
+        self.import_greeting_btn.setStyleSheet("font-size: 11px; padding: 2px 8px; background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 4px; color: #334155; font-weight: 500;")
+        self.import_greeting_btn.setToolTip("从本地 .txt 文本文件批量导入打招呼话术（支持多行，发送时自动随机轮换）")
+        self.import_greeting_btn.clicked.connect(self._import_greeting_txt_file)
+        followback_greeting_row.addWidget(followback_greeting_label)
+        followback_greeting_row.addWidget(self.custom_followback_greeting_input, 1)
+        followback_greeting_row.addWidget(self.import_greeting_btn)
+        auto_dm_followback_vbox.addLayout(followback_greeting_row)
+
+        auto_dm_followback_hint = QLabel("💡 巡检通知栏发现回关博主后自动私信；支持填入自定义话术，留空时 AI 结合角色人设生成", objectName="dialogHint")
+        auto_dm_followback_hint.setStyleSheet("color: #0284c7; font-size: 11px;")
+        auto_dm_followback_hint.setWordWrap(True)
+        auto_dm_followback_vbox.addWidget(auto_dm_followback_hint)
+        safety_grid.addWidget(auto_dm_followback_box, 4, 1, 1, 2)
+
+        # 双向同步通知栏回关打招呼开关
+        if hasattr(self, "auto_dm_followback_enabled_input_tab0"):
+            self.auto_dm_followback_enabled_input.toggled.connect(
+                lambda val: hasattr(self, "auto_dm_followback_enabled_input_tab0") and self.auto_dm_followback_enabled_input_tab0.isChecked() != val and self.auto_dm_followback_enabled_input_tab0.setChecked(val)
+            )
+            self.auto_dm_followback_enabled_input_tab0.toggled.connect(
+                lambda val: hasattr(self, "auto_dm_followback_enabled_input") and self.auto_dm_followback_enabled_input.isChecked() != val and self.auto_dm_followback_enabled_input.setChecked(val)
+            )
+        if hasattr(self, "chat_followback_enabled_input"):
+            self.auto_dm_followback_enabled_input.toggled.connect(
+                lambda val: hasattr(self, "chat_followback_enabled_input") and self.chat_followback_enabled_input.isChecked() != val and self.chat_followback_enabled_input.setChecked(val)
+            )
+            self.chat_followback_enabled_input.toggled.connect(
+                lambda val: hasattr(self, "auto_dm_followback_enabled_input") and self.auto_dm_followback_enabled_input.isChecked() != val and self.auto_dm_followback_enabled_input.setChecked(val)
+            )
+
+        # Row 5: 主动拓客发送 AI 破冰私信 (默认关闭，用户自主勾选开启)
+        safety_grid.addWidget(_make_safety_label("拓客破冰私信"), 5, 0)
+        allow_dm_box = QWidget()
+        allow_dm_vbox = QVBoxLayout(allow_dm_box)
+        allow_dm_vbox.setContentsMargins(0, 0, 0, 0)
+        allow_dm_vbox.setSpacing(2)
+        self.allow_dm_outreach_input_tab2 = QCheckBox("✉️ 主动搜索拓客发送 AI 破冰私信（默认关闭；关注目标博主后主动发送首条破冰私信）")
+        self.allow_dm_outreach_input_tab2.setChecked(bool(active.get("allow_dm", False)))
+        self.allow_dm_outreach_input_tab2.setToolTip("默认关闭。若仅需传统的关键词搜索、关注、点赞等操作，请保持不勾选；勾选后，系统将在成功关注博主后，结合其主页与推文动态，由 AI 自动发送一条破冰私信。")
+        self._register_inspector_hint(self.allow_dm_outreach_input_tab2, "allow_dm")
+        allow_dm_hint = QLabel("💡 默认关闭。不勾选时只执行搜索关注点赞等旧常规操作，绝不发送私信；需要时可自主勾选开启", objectName="dialogHint")
+        allow_dm_hint.setStyleSheet("color: #0284c7; font-size: 11px;")
+        allow_dm_hint.setWordWrap(True)
+        allow_dm_vbox.addWidget(self.allow_dm_outreach_input_tab2)
+        allow_dm_vbox.addWidget(allow_dm_hint)
+        safety_grid.addWidget(allow_dm_box, 5, 1, 1, 2)
+
+        # 双向同步拓客主动破冰私信开关
+        if hasattr(self, "allow_dm_outreach_input"):
+            self.allow_dm_outreach_input.toggled.connect(
+                lambda val: hasattr(self, "allow_dm_outreach_input_tab2") and self.allow_dm_outreach_input_tab2.isChecked() != val and self.allow_dm_outreach_input_tab2.setChecked(val)
+            )
+            self.allow_dm_outreach_input_tab2.toggled.connect(
+                lambda val: hasattr(self, "allow_dm_outreach_input") and self.allow_dm_outreach_input.isChecked() != val and self.allow_dm_outreach_input.setChecked(val)
+            )
+
+        safety_layout.addLayout(safety_grid)
+
+        # 可折叠高级防风控参数抽屉（默认折叠，压缩高频视觉噪音）
+        self.advanced_risk_drawer = QFrame(objectName="advancedRiskDrawer")
+        self.advanced_risk_drawer.setStyleSheet("""
+            QFrame#advancedRiskDrawer {
+                background: #F8FAFC;
+                border: 1px solid #E2E8F0;
+                border-radius: 8px;
+            }
+            QPushButton#advancedRiskToggle {
+                text-align: left;
+                background: transparent;
+                border: none;
+                color: #334155;
+                font-size: 12px;
+                font-weight: 700;
+                padding: 8px 12px;
+            }
+            QPushButton#advancedRiskToggle:hover {
+                color: #1D4ED8;
+                background: #EFF6FF;
+                border-radius: 7px;
+            }
+        """)
+        adv_drawer_vbox = QVBoxLayout(self.advanced_risk_drawer)
+        adv_drawer_vbox.setContentsMargins(0, 0, 0, 0)
+        adv_drawer_vbox.setSpacing(0)
+
+        self.advanced_risk_toggle = QPushButton("▶ 展开高级防风控参数（已启用 0 项）")
+        self.advanced_risk_toggle.setObjectName("advancedRiskToggle")
+        self.advanced_risk_toggle.setCheckable(True)
+        self.advanced_risk_toggle.setChecked(False)
+        self.advanced_risk_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        adv_drawer_vbox.addWidget(self.advanced_risk_toggle)
+
+        self.advanced_risk_content = QWidget()
+        self.advanced_risk_content.setVisible(False)
+        adv_risk_grid = QGridLayout(self.advanced_risk_content)
+        adv_risk_grid.setContentsMargins(12, 6, 12, 12)
+        adv_risk_grid.setHorizontalSpacing(18)
+        adv_risk_grid.setVerticalSpacing(8)
+        adv_risk_grid.setColumnMinimumWidth(0, 85)
+        adv_risk_grid.setColumnMinimumWidth(1, 260)
+        adv_risk_grid.setColumnMinimumWidth(2, 280)
+
+        # Drawer Row 0: 拟人消痕
+        adv_risk_grid.addWidget(_make_safety_label("拟人消痕"), 0, 0)
         cold_start_warmup_widget = QWidget()
         cold_start_warmup_layout = QHBoxLayout(cold_start_warmup_widget)
         cold_start_warmup_layout.setContentsMargins(0, 0, 0, 0)
@@ -1559,7 +1796,7 @@ class TaskConfigDialog(QDialog):
             self.cold_start_warmup_max_input.setEnabled(enabled)
 
         self.cold_start_warmup_enabled_input.toggled.connect(_sync_warmup_state)
-        safety_grid.addWidget(cold_start_warmup_widget, 3, 1)
+        adv_risk_grid.addWidget(cold_start_warmup_widget, 0, 1)
 
         casual_tweet_widget = QWidget()
         casual_tweet_layout = QHBoxLayout(casual_tweet_widget)
@@ -1579,10 +1816,10 @@ class TaskConfigDialog(QDialog):
         casual_tweet_layout.addWidget(self.casual_tweet_topic_input)
         casual_tweet_layout.addStretch(1)
         self.casual_tweet_enabled_input.toggled.connect(self.casual_tweet_topic_input.setEnabled)
-        safety_grid.addWidget(casual_tweet_widget, 3, 2)
+        adv_risk_grid.addWidget(casual_tweet_widget, 0, 2)
 
-        # Row 4: 时区语言对齐 (跨列整行)
-        safety_grid.addWidget(_make_safety_label("时区语言对齐"), 4, 0)
+        # Drawer Row 1: 时区语言对齐
+        adv_risk_grid.addWidget(_make_safety_label("时区语言对齐"), 1, 0)
         timezone_override_box = QWidget()
         timezone_layout = QHBoxLayout(timezone_override_box)
         timezone_layout.setContentsMargins(0, 0, 0, 0)
@@ -1631,10 +1868,10 @@ class TaskConfigDialog(QDialog):
         timezone_layout.addWidget(self.cdp_override_timezone_input)
         timezone_layout.addWidget(self.cdp_geolocation_override_enabled_input)
         timezone_layout.addStretch(1)
-        safety_grid.addWidget(timezone_override_box, 4, 1, 1, 2)
+        adv_risk_grid.addWidget(timezone_override_box, 1, 1, 1, 2)
 
-        # Row 5: 致命风控熔断 (跨列整行)
-        safety_grid.addWidget(_make_safety_label("风控熔断保护"), 5, 0)
+        # Drawer Row 2: 致命风控熔断
+        adv_risk_grid.addWidget(_make_safety_label("风控熔断保护"), 2, 0)
         graphql_risk_box = QWidget()
         graphql_risk_layout = QHBoxLayout(graphql_risk_box)
         graphql_risk_layout.setContentsMargins(0, 0, 0, 0)
@@ -1655,10 +1892,10 @@ class TaskConfigDialog(QDialog):
         graphql_risk_layout.addWidget(self.graphql_risk_pause_enabled_input)
         graphql_risk_layout.addWidget(graphql_risk_badge)
         graphql_risk_layout.addStretch(1)
-        safety_grid.addWidget(graphql_risk_box, 5, 1, 1, 2)
+        adv_risk_grid.addWidget(graphql_risk_box, 2, 1, 1, 2)
 
-        # Row 6: 工作室协同 (跨列整行)
-        safety_grid.addWidget(_make_safety_label("工作室协同"), 6, 0)
+        # Drawer Row 3: 工作室协同
+        adv_risk_grid.addWidget(_make_safety_label("工作室协同"), 3, 0)
         studio_box = QWidget()
         studio_layout = QHBoxLayout(studio_box)
         studio_layout.setContentsMargins(0, 0, 0, 0)
@@ -1689,10 +1926,10 @@ class TaskConfigDialog(QDialog):
         studio_layout.addWidget(self.cloud_dedup_enabled_input)
         studio_layout.addWidget(self.cloud_dedup_studio_token_input)
         studio_layout.addStretch(1)
-        safety_grid.addWidget(studio_box, 6, 1, 1, 2)
+        adv_risk_grid.addWidget(studio_box, 3, 1, 1, 2)
 
-        # Row 7: 高阶拟人防封 (双列并排，自然摸鱼 + 卡片质检，带底部小字标明开启好处)
-        safety_grid.addWidget(_make_safety_label("高阶拟人防封"), 7, 0)
+        # Drawer Row 4: 高阶拟人防封
+        adv_risk_grid.addWidget(_make_safety_label("高阶拟人防封"), 4, 0)
 
         natural_roaming_box = QWidget()
         natural_roaming_vbox = QVBoxLayout(natural_roaming_box)
@@ -1707,7 +1944,7 @@ class TaskConfigDialog(QDialog):
         natural_roaming_hint.setWordWrap(True)
         natural_roaming_vbox.addWidget(self.natural_roaming_enabled_input)
         natural_roaming_vbox.addWidget(natural_roaming_hint)
-        safety_grid.addWidget(natural_roaming_box, 7, 1)
+        adv_risk_grid.addWidget(natural_roaming_box, 4, 1)
 
         pre_click_guard_box = QWidget()
         pre_click_guard_vbox = QVBoxLayout(pre_click_guard_box)
@@ -1722,10 +1959,10 @@ class TaskConfigDialog(QDialog):
         pre_click_guard_hint.setWordWrap(True)
         pre_click_guard_vbox.addWidget(self.pre_click_guard_enabled_input)
         pre_click_guard_vbox.addWidget(pre_click_guard_hint)
-        safety_grid.addWidget(pre_click_guard_box, 7, 2)
+        adv_risk_grid.addWidget(pre_click_guard_box, 4, 2)
 
-        # Row 8: 最新流自愈 (跨列整行，最新流深滚翻页自愈，带小字标明好处)
-        safety_grid.addWidget(_make_safety_label("最新流自愈"), 8, 0)
+        # Drawer Row 5: 最新流自愈
+        adv_risk_grid.addWidget(_make_safety_label("最新流自愈"), 5, 0)
         search_pagination_box = QWidget()
         search_pagination_vbox = QVBoxLayout(search_pagination_box)
         search_pagination_vbox.setContentsMargins(0, 0, 0, 0)
@@ -1739,10 +1976,10 @@ class TaskConfigDialog(QDialog):
         search_pagination_hint.setWordWrap(True)
         search_pagination_vbox.addWidget(self.search_pagination_refresh_enabled_input)
         search_pagination_vbox.addWidget(search_pagination_hint)
-        safety_grid.addWidget(search_pagination_box, 8, 1, 1, 2)
+        adv_risk_grid.addWidget(search_pagination_box, 5, 1, 1, 2)
 
-        # Row 9: 底层数据流透视预筛 (实验性功能·可选开关，默认关闭)
-        safety_grid.addWidget(_make_safety_label("底层数据透视"), 9, 0)
+        # Drawer Row 6: 底层数据流透视预筛
+        adv_risk_grid.addWidget(_make_safety_label("底层数据透视"), 6, 0)
         graphql_scout_box = QWidget()
         graphql_scout_vbox = QVBoxLayout(graphql_scout_box)
         graphql_scout_vbox.setContentsMargins(0, 0, 0, 0)
@@ -1756,10 +1993,10 @@ class TaskConfigDialog(QDialog):
         graphql_scout_hint.setWordWrap(True)
         graphql_scout_vbox.addWidget(self.graphql_scout_filter_enabled_input)
         graphql_scout_vbox.addWidget(graphql_scout_hint)
-        safety_grid.addWidget(graphql_scout_box, 9, 1, 1, 2)
+        adv_risk_grid.addWidget(graphql_scout_box, 6, 1, 1, 2)
 
-        # Row 10: 真人新人智能识别 (自定义开启，吸纳带 7~8 位系统随机数字的真实小白新手)
-        safety_grid.addWidget(_make_safety_label("新人智能识别"), 10, 0)
+        # Drawer Row 7: 真人新人智能识别
+        adv_risk_grid.addWidget(_make_safety_label("新人智能识别"), 7, 0)
         smart_newbie_box = QWidget()
         smart_newbie_vbox = QVBoxLayout(smart_newbie_box)
         smart_newbie_vbox.setContentsMargins(0, 0, 0, 0)
@@ -1773,10 +2010,10 @@ class TaskConfigDialog(QDialog):
         smart_newbie_hint.setWordWrap(True)
         smart_newbie_vbox.addWidget(self.smart_newbie_recognition_enabled_input)
         smart_newbie_vbox.addWidget(smart_newbie_hint)
-        safety_grid.addWidget(smart_newbie_box, 10, 1, 1, 2)
+        adv_risk_grid.addWidget(smart_newbie_box, 7, 1, 1, 2)
 
-        # Row 11: 极速省流防卡 (自定义开启，阻断大体积视频与HLS流切片加载，降低约60%内存与显存)
-        safety_grid.addWidget(_make_safety_label("视频流阻断"), 11, 0)
+        # Drawer Row 8: 极速省流防卡
+        adv_risk_grid.addWidget(_make_safety_label("视频流阻断"), 8, 0)
         block_video_box = QWidget()
         block_video_vbox = QVBoxLayout(block_video_box)
         block_video_vbox.setContentsMargins(0, 0, 0, 0)
@@ -1790,10 +2027,10 @@ class TaskConfigDialog(QDialog):
         block_video_hint.setWordWrap(True)
         block_video_vbox.addWidget(self.block_video_streams_input)
         block_video_vbox.addWidget(block_video_hint)
-        safety_grid.addWidget(block_video_box, 11, 1, 1, 2)
+        adv_risk_grid.addWidget(block_video_box, 8, 1, 1, 2)
 
-        # Row 12: 真人级多模态视觉审视 (自定义开启，头像配图扫毒，识别真实车主，过滤广告海报与二维码)
-        safety_grid.addWidget(_make_safety_label("真人视觉审视"), 12, 0)
+        # Drawer Row 9: 真人级多模态视觉审视
+        adv_risk_grid.addWidget(_make_safety_label("真人视觉审视"), 9, 0)
         vision_filter_box = QWidget()
         vision_filter_vbox = QVBoxLayout(vision_filter_box)
         vision_filter_vbox.setContentsMargins(0, 0, 0, 0)
@@ -1807,120 +2044,36 @@ class TaskConfigDialog(QDialog):
         vision_filter_hint.setWordWrap(True)
         vision_filter_vbox.addWidget(self.vision_filter_enabled_input)
         vision_filter_vbox.addWidget(vision_filter_hint)
-        safety_grid.addWidget(vision_filter_box, 12, 1, 1, 2)
+        adv_risk_grid.addWidget(vision_filter_box, 9, 1, 1, 2)
 
-        # Row 13: 智能收件箱自动回聊 (根据 AI 人设在 /messages 中与多位博主沟通转化)
-        safety_grid.addWidget(_make_safety_label("收件箱自动回聊"), 13, 0)
-        auto_reply_inbox_box = QWidget()
-        auto_reply_inbox_vbox = QVBoxLayout(auto_reply_inbox_box)
-        auto_reply_inbox_vbox.setContentsMargins(0, 0, 0, 0)
-        auto_reply_inbox_vbox.setSpacing(2)
-        self.auto_reply_inbox_enabled_input_tab2 = QCheckBox("💬 智能收件箱自动回聊（根据 AI 人设在 /messages 中与多位博主沟通转化）")
-        self.auto_reply_inbox_enabled_input_tab2.setChecked(bool(active.get("auto_reply_inbox_enabled", False)))
-        self.auto_reply_inbox_enabled_input_tab2.setToolTip("开启后，在批次转换或巡视时进入私信收件箱，识别博主发来的最新消息，结合 AI 角色人设自动拟人回复并推进交流。")
-        self._register_inspector_hint(self.auto_reply_inbox_enabled_input_tab2, "auto_reply_inbox")
-        auto_reply_inbox_hint = QLabel("💡 依据本地 AI 账号人设，在私信收件箱自动阅读博主回复并拟人跟进，实现无感智能转化", objectName="dialogHint")
-        auto_reply_inbox_hint.setStyleSheet("color: #0284c7; font-size: 11px;")
-        auto_reply_inbox_hint.setWordWrap(True)
-        auto_reply_inbox_vbox.addWidget(self.auto_reply_inbox_enabled_input_tab2)
-        auto_reply_inbox_vbox.addWidget(auto_reply_inbox_hint)
-        safety_grid.addWidget(auto_reply_inbox_box, 13, 1, 1, 2)
+        self._advanced_risk_checkboxes = (
+            self.cold_start_warmup_enabled_input,
+            self.casual_tweet_enabled_input,
+            self.cdp_timezone_override_enabled_input,
+            self.cdp_geolocation_override_enabled_input,
+            self.graphql_risk_pause_enabled_input,
+            self.cloud_dedup_enabled_input,
+            self.natural_roaming_enabled_input,
+            self.pre_click_guard_enabled_input,
+            self.search_pagination_refresh_enabled_input,
+            self.graphql_scout_filter_enabled_input,
+            self.smart_newbie_recognition_enabled_input,
+            self.block_video_streams_input,
+            self.vision_filter_enabled_input,
+        )
+        for cb in self._advanced_risk_checkboxes:
+            cb.toggled.connect(lambda _checked: self._update_advanced_risk_summary())
 
-        # 双向同步智能收件箱自动回聊开关
-        if hasattr(self, "auto_reply_inbox_enabled_input"):
-            self.auto_reply_inbox_enabled_input.toggled.connect(
-                lambda val: hasattr(self, "auto_reply_inbox_enabled_input_tab2") and self.auto_reply_inbox_enabled_input_tab2.isChecked() != val and self.auto_reply_inbox_enabled_input_tab2.setChecked(val)
-            )
-            self.auto_reply_inbox_enabled_input_tab2.toggled.connect(
-                lambda val: hasattr(self, "auto_reply_inbox_enabled_input") and self.auto_reply_inbox_enabled_input.isChecked() != val and self.auto_reply_inbox_enabled_input.setChecked(val)
-            )
-        if hasattr(self, "chat_inbox_enabled_input"):
-            self.chat_inbox_enabled_input.toggled.connect(
-                lambda val: hasattr(self, "auto_reply_inbox_enabled_input_tab2") and self.auto_reply_inbox_enabled_input_tab2.isChecked() != val and self.auto_reply_inbox_enabled_input_tab2.setChecked(val)
-            )
-            self.auto_reply_inbox_enabled_input_tab2.toggled.connect(
-                lambda val: hasattr(self, "chat_inbox_enabled_input") and self.chat_inbox_enabled_input.isChecked() != val and self.chat_inbox_enabled_input.setChecked(val)
-            )
+        def _toggle_advanced_risk_drawer(checked: bool) -> None:
+            self.advanced_risk_content.setVisible(bool(checked))
+            self._update_advanced_risk_summary()
 
-        # Row 14: 通知栏回关博主自动私信打招呼 (自定义话术 / AI 生成)
-        safety_grid.addWidget(_make_safety_label("回关私信打招呼"), 14, 0)
-        auto_dm_followback_box = QWidget()
-        auto_dm_followback_vbox = QVBoxLayout(auto_dm_followback_box)
-        auto_dm_followback_vbox.setContentsMargins(0, 0, 0, 0)
-        auto_dm_followback_vbox.setSpacing(4)
-        self.auto_dm_followback_enabled_input = QCheckBox("👋 回关博主自动私信打招呼（巡检通知栏，向新回关博主主动破冰）")
-        self.auto_dm_followback_enabled_input.setChecked(bool(active.get("auto_dm_followback_enabled", True)))
-        self.auto_dm_followback_enabled_input.setToolTip("开启后，自动巡视通知中心 (/notifications)；识别新回关的博主，自动发起打招呼私信。")
-        self._register_inspector_hint(self.auto_dm_followback_enabled_input, "auto_dm_followback")
-        auto_dm_followback_vbox.addWidget(self.auto_dm_followback_enabled_input)
-
-        followback_greeting_row = QHBoxLayout()
-        followback_greeting_row.setSpacing(6)
-        followback_greeting_label = QLabel("自定义招呼话术：", objectName="compactFieldLabel")
-        followback_greeting_label.setStyleSheet("font-size: 11px; color: #475569;")
-        self.custom_followback_greeting_input = QLineEdit()
-        self.custom_followback_greeting_input.setText(str(active.get("custom_followback_greeting") or ""))
-        self.custom_followback_greeting_input.setPlaceholderText("可填入自定义打招呼内容，支持 {name} 占位符；留空则由 AI 结合人设自动生成")
-        self.custom_followback_greeting_input.setStyleSheet("font-size: 11px; padding: 3px 6px; border: 1px solid #cbd5e1; border-radius: 4px;")
-        self.import_greeting_btn = QPushButton("📁 导入文本")
-        self.import_greeting_btn.setFixedHeight(24)
-        self.import_greeting_btn.setStyleSheet("font-size: 11px; padding: 2px 8px; background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 4px; color: #334155; font-weight: 500;")
-        self.import_greeting_btn.setToolTip("从本地 .txt 文本文件批量导入打招呼话术（支持多行，发送时自动随机轮换）")
-        self.import_greeting_btn.clicked.connect(self._import_greeting_txt_file)
-        followback_greeting_row.addWidget(followback_greeting_label)
-        followback_greeting_row.addWidget(self.custom_followback_greeting_input, 1)
-        followback_greeting_row.addWidget(self.import_greeting_btn)
-        auto_dm_followback_vbox.addLayout(followback_greeting_row)
-
-        auto_dm_followback_hint = QLabel("💡 巡检通知栏发现回关博主后自动私信；支持填入自定义话术，留空时 AI 结合角色人设生成", objectName="dialogHint")
-        auto_dm_followback_hint.setStyleSheet("color: #0284c7; font-size: 11px;")
-        auto_dm_followback_hint.setWordWrap(True)
-        auto_dm_followback_vbox.addWidget(auto_dm_followback_hint)
-        safety_grid.addWidget(auto_dm_followback_box, 14, 1, 1, 2)
-
-        # 双向同步通知栏回关打招呼开关
-        if hasattr(self, "auto_dm_followback_enabled_input_tab0"):
-            self.auto_dm_followback_enabled_input.toggled.connect(
-                lambda val: hasattr(self, "auto_dm_followback_enabled_input_tab0") and self.auto_dm_followback_enabled_input_tab0.isChecked() != val and self.auto_dm_followback_enabled_input_tab0.setChecked(val)
-            )
-            self.auto_dm_followback_enabled_input_tab0.toggled.connect(
-                lambda val: hasattr(self, "auto_dm_followback_enabled_input") and self.auto_dm_followback_enabled_input.isChecked() != val and self.auto_dm_followback_enabled_input.setChecked(val)
-            )
-        if hasattr(self, "chat_followback_enabled_input"):
-            self.auto_dm_followback_enabled_input.toggled.connect(
-                lambda val: hasattr(self, "chat_followback_enabled_input") and self.chat_followback_enabled_input.isChecked() != val and self.chat_followback_enabled_input.setChecked(val)
-            )
-            self.chat_followback_enabled_input.toggled.connect(
-                lambda val: hasattr(self, "auto_dm_followback_enabled_input") and self.auto_dm_followback_enabled_input.isChecked() != val and self.auto_dm_followback_enabled_input.setChecked(val)
-            )
-
-        # Row 15: 主动拓客发送 AI 破冰私信 (默认关闭，用户自主勾选开启)
-        safety_grid.addWidget(_make_safety_label("拓客破冰私信"), 15, 0)
-        allow_dm_box = QWidget()
-        allow_dm_vbox = QVBoxLayout(allow_dm_box)
-        allow_dm_vbox.setContentsMargins(0, 0, 0, 0)
-        allow_dm_vbox.setSpacing(2)
-        self.allow_dm_outreach_input_tab2 = QCheckBox("✉️ 主动搜索拓客发送 AI 破冰私信（默认关闭；关注目标博主后主动发送首条破冰私信）")
-        self.allow_dm_outreach_input_tab2.setChecked(bool(active.get("allow_dm", False)))
-        self.allow_dm_outreach_input_tab2.setToolTip("默认关闭。若仅需传统的关键词搜索、关注、点赞等操作，请保持不勾选；勾选后，系统将在成功关注博主后，结合其主页与推文动态，由 AI 自动发送一条破冰私信。")
-        self._register_inspector_hint(self.allow_dm_outreach_input_tab2, "allow_dm")
-        allow_dm_hint = QLabel("💡 默认关闭。不勾选时只执行搜索关注点赞等旧常规操作，绝不发送私信；需要时可自主勾选开启", objectName="dialogHint")
-        allow_dm_hint.setStyleSheet("color: #0284c7; font-size: 11px;")
-        allow_dm_hint.setWordWrap(True)
-        allow_dm_vbox.addWidget(self.allow_dm_outreach_input_tab2)
-        allow_dm_vbox.addWidget(allow_dm_hint)
-        safety_grid.addWidget(allow_dm_box, 15, 1, 1, 2)
-
-        # 双向同步拓客主动破冰私信开关
-        if hasattr(self, "allow_dm_outreach_input"):
-            self.allow_dm_outreach_input.toggled.connect(
-                lambda val: hasattr(self, "allow_dm_outreach_input_tab2") and self.allow_dm_outreach_input_tab2.isChecked() != val and self.allow_dm_outreach_input_tab2.setChecked(val)
-            )
-            self.allow_dm_outreach_input_tab2.toggled.connect(
-                lambda val: hasattr(self, "allow_dm_outreach_input") and self.allow_dm_outreach_input.isChecked() != val and self.allow_dm_outreach_input.setChecked(val)
-            )
+        self.advanced_risk_toggle.toggled.connect(_toggle_advanced_risk_drawer)
+        adv_drawer_vbox.addWidget(self.advanced_risk_content)
+        self._update_advanced_risk_summary()
 
         safety_layout.addLayout(safety_grid)
+        safety_layout.addWidget(self.advanced_risk_drawer)
 
         advanced_limits = QFrame(objectName="advancedInteractionLimits")
         advanced_limits_layout = QVBoxLayout(advanced_limits)
@@ -2095,6 +2248,21 @@ class TaskConfigDialog(QDialog):
         dialog_footer = QFrame(objectName="dialogFooter")
         footer_layout = QHBoxLayout(dialog_footer)
         footer_layout.setContentsMargins(24, 8, 24, 10)
+        footer_layout.setSpacing(10)
+
+        self.apply_batch_button = QPushButton(
+            f"💾 保存并应用到已选 {len(self._target_ids)} 个账号"
+        )
+        self.apply_batch_button.setObjectName("dialogBatchApplyButton")
+        self.apply_batch_button.setMinimumHeight(34)
+        self.apply_batch_button.setStyleSheet(
+            "background: #EFF6FF; color: #1D4ED8; border: 1px solid #93C5FD; "
+            "border-radius: 6px; padding: 0 14px; font-weight: 700; font-size: 12px;"
+        )
+        self.apply_batch_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_batch_button.setVisible(len(self._target_ids) > 1)
+        self.apply_batch_button.clicked.connect(self._accept_batch_save_only)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
         self.cancel_button = buttons.button(QDialogButtonBox.StandardButton.Cancel)
@@ -2103,9 +2271,10 @@ class TaskConfigDialog(QDialog):
             self.ok_button.setObjectName("dialogPrimaryButton")
         if self.cancel_button:
             self.cancel_button.setText("取消")
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._accept_and_run)
         buttons.rejected.connect(self.reject)
         footer_layout.addStretch(1)
+        footer_layout.addWidget(self.apply_batch_button)
         footer_layout.addWidget(buttons)
         shell.addWidget(dialog_footer)
 
@@ -2645,10 +2814,119 @@ class TaskConfigDialog(QDialog):
         if hasattr(self, "chat_dm_pwd_input"):
             self.chat_dm_pwd_input.setText(str(active.get("dm_password") or ""))
         self._sync_mode_visibility()
+        self._update_advanced_risk_summary()
         # Do not discard the server/cached choices already loaded by the
         # parallel engine-list request. This used to make a published engine
         # flash briefly, then disappear when the task config callback arrived.
         self.set_engines(None, str(active.get("engine_id") or "default"))
+
+    def _accept_and_run(self) -> None:
+        self.save_only_mode = False
+        self.accept()
+
+    def _accept_batch_save_only(self) -> None:
+        self.save_only_mode = True
+        self.accept()
+
+    def _update_advanced_risk_summary(self) -> None:
+        if not hasattr(self, "advanced_risk_toggle"):
+            return
+        boxes = getattr(self, "_advanced_risk_checkboxes", ())
+        enabled_count = sum(1 for cb in boxes if cb.isChecked())
+        is_open = bool(
+            hasattr(self, "advanced_risk_content")
+            and not self.advanced_risk_content.isHidden()
+        )
+        arrow = "▼ 收起" if is_open else "▶ 展开"
+        self.advanced_risk_toggle.setText(f"{arrow}高级防风控参数（已启用 {enabled_count} 项）")
+
+    def apply_quick_preset(self, preset_name: str) -> None:
+        """Apply one of the three battle-tested presets cleanly without locking user tweaks."""
+        key = str(preset_name or "").strip().lower()
+        core_safety_on = (
+            "filter_verified_input",
+            "filter_parody_input",
+            "filter_bot_input",
+            "filter_underage_input",
+            "filter_accounts_with_links_input",
+            "filter_blacklist_input",
+            "follow_burst_cooling_enabled_input",
+            "soft_landing_enabled_input",
+            "graphql_risk_pause_enabled_input",
+            "graphql_scout_filter_enabled_input",
+            "block_video_streams_input",
+            "cold_start_warmup_enabled_input",
+        )
+
+        def _set_checked(attr: str, val: bool) -> None:
+            w = getattr(self, attr, None)
+            if w is not None and hasattr(w, "setChecked"):
+                w.setChecked(val)
+
+        if key in ("newbie", "followback"):
+            if str(self.outreach_mode_input.currentData() or "") == "chat_only":
+                kw_idx = self.outreach_mode_input.findData("keyword")
+                if kw_idx >= 0:
+                    self.outreach_mode_input.setCurrentIndex(kw_idx)
+            safe_idx = self.execution_preset_input.findData("safe")
+            if safe_idx >= 0:
+                self.execution_preset_input.setCurrentIndex(safe_idx)
+            for attr in core_safety_on:
+                _set_checked(attr, True)
+            for attr in ("allow_dm_outreach_input", "allow_dm_outreach_input_tab2"):
+                _set_checked(attr, False)
+            if hasattr(self, "action_permission_inputs"):
+                for act, val in (("like", True), ("follow", True), ("dm", False)):
+                    if act in self.action_permission_inputs:
+                        self.action_permission_inputs[act].setChecked(val)
+
+            if key == "newbie":
+                self.daily_limit_input.setValue(15)
+                _set_checked("warmup_ramp_enabled_input", True)
+                _set_checked("allow_retweet_input", False)
+                if hasattr(self, "action_permission_inputs") and "reply" in self.action_permission_inputs:
+                    self.action_permission_inputs["reply"].setChecked(False)
+                self._set_ai_reply_ratio(0.0)
+                tip = "✅ 已套用【🌱 新号养号】预设：上限 15 人 · 阶梯养号已开 · 已禁主动私信与转发评论，可继续微调"
+            else:
+                self.daily_limit_input.setValue(50)
+                _set_checked("warmup_ramp_enabled_input", False)
+                _set_checked("authenticity_learning_input", True)
+                _set_checked("auto_dm_followback_enabled_input", True)
+                _set_checked("auto_dm_followback_enabled_input_tab0", True)
+                tip = "✅ 已套用【🎯 精准必回关拓客】预设：上限 50 人 · 真人自学习+回关招呼已开 · 禁主动硬私信，可继续微调"
+        elif key == "chat_only":
+            chat_idx = self.outreach_mode_input.findData("chat_only")
+            if chat_idx >= 0:
+                self.outreach_mode_input.setCurrentIndex(chat_idx)
+            for attr in (
+                "auto_reply_inbox_enabled_input",
+                "auto_reply_inbox_enabled_input_tab2",
+                "chat_inbox_enabled_input",
+                "auto_dm_followback_enabled_input",
+                "auto_dm_followback_enabled_input_tab0",
+                "chat_followback_enabled_input",
+                "allow_dm_outreach_input",
+                "allow_dm_outreach_input_tab2",
+            ):
+                _set_checked(attr, True)
+            _set_checked("allow_retweet_input", False)
+            if hasattr(self, "action_permission_inputs"):
+                for act in ("like", "follow", "reply", "bookmark"):
+                    if act in self.action_permission_inputs:
+                        self.action_permission_inputs[act].setChecked(False)
+                if "dm" in self.action_permission_inputs:
+                    self.action_permission_inputs["dm"].setChecked(True)
+            tip = "✅ 已套用【💬 纯私信值守】预设：零关注仅自动回聊与回关招呼，可继续微调"
+        else:
+            return
+
+        self._sync_mode_visibility()
+        self._update_schedule_controls()
+        self._update_advanced_risk_summary()
+        if hasattr(self, "preset_feedback_label"):
+            self.preset_feedback_label.setText(tip)
+            self.preset_feedback_label.setVisible(True)
 
     def _apply_schedule(self, active: dict[str, Any]) -> None:
         mode = str(active.get("schedule_mode") or "smart").lower()
@@ -6698,7 +6976,14 @@ class MainWindow(QMainWindow):
         self._account_view_signature: tuple[Any, ...] | None = None
         self._account_layout_signature: tuple[Any, ...] | None = None
         self._account_cards_by_id: dict[str, AccountCardWidget] = {}
+        self._status_filter_mode: str = "all"
+        self._account_search_text: str = ""
+        self._account_search_debounce_timer = QTimer(self)
+        self._account_search_debounce_timer.setSingleShot(True)
+        self._account_search_debounce_timer.setInterval(150)
+        self._account_search_debounce_timer.timeout.connect(self._on_account_search_debounced)
         self._is_background_polling: bool = False
+        self._main_log_history: deque[str] = deque(maxlen=1500)
         self._pending_log_lines: deque[str] = deque(maxlen=200)
         self._recent_log_lines: deque[str] = deque(maxlen=20)
         self._chat_log_entries: list[dict[str, str]] = []
@@ -6965,6 +7250,63 @@ class MainWindow(QMainWindow):
             return
         self._read_log_file_tail()
 
+    def _selected_account_log_tokens(self) -> list[str]:
+        tokens: list[str] = []
+        for pid in self.selected_profile_ids():
+            if pid:
+                tokens.append(pid)
+            rec = self._account_rows_by_id.get(pid)
+            if rec is not None:
+                pname = str(getattr(rec, "profile_name", "") or "").strip()
+                uname = str(getattr(rec, "x_username", "") or "").strip().lstrip("@")
+                if pname:
+                    tokens.append(pname)
+                if uname:
+                    tokens.append(f"@{uname}")
+                    tokens.append(uname)
+        return [tok.lower() for tok in dict.fromkeys(tokens) if tok]
+
+    def _filter_log_lines(self, lines: list[str]) -> list[str]:
+        only_selected = bool(
+            hasattr(self, "log_filter_selected_cb")
+            and self.log_filter_selected_cb.isChecked()
+        )
+        level_mode = (
+            str(self.log_filter_level_combo.currentData() or "all")
+            if hasattr(self, "log_filter_level_combo")
+            else "all"
+        )
+        if not only_selected and level_mode == "all":
+            return lines
+
+        tokens = self._selected_account_log_tokens() if only_selected else []
+        if only_selected and not tokens:
+            return []
+
+        success_markers = ("✅", "➕", "👍", "🎉", "SUCCEEDED", "成功")
+        alert_markers = ("⚠️", "🚨", "❌", "🛑", "ERROR", "FAILED", "CHALLENGE", "RATE_LIMIT", "风控", "熔断", "失败", "异常")
+
+        matched: list[str] = []
+        for raw in lines:
+            lower_line = raw.lower()
+            if only_selected and not any(tok in lower_line for tok in tokens):
+                continue
+            if level_mode == "success" and not any(m in raw for m in success_markers):
+                continue
+            if level_mode == "alert" and not any(m in raw for m in alert_markers):
+                continue
+            matched.append(raw)
+        return matched
+
+    def _rebuild_main_log_view(self) -> None:
+        if not hasattr(self, "log_output") or self._closing:
+            return
+        matched = self._filter_log_lines(list(self._main_log_history))
+        self.log_output.setPlainText("\n".join(matched))
+        if self._auto_scroll_main_log:
+            self._scroll_main_log_to_latest()
+        self._reposition_scroll_to_bottom_btn()
+
     def _flush_log_buffer(self) -> None:
         self._log_flush_scheduled = False
         if not self._pending_log_lines or self._closing:
@@ -6973,11 +7315,15 @@ class MainWindow(QMainWindow):
         self._pending_log_lines.clear()
         if len(lines) > 200:
             lines = lines[-200:]
-        self.log_output.appendPlainText("\n".join(lines))
+        self._main_log_history.extend(lines)
+        visible_lines = self._filter_log_lines(lines)
+        if not visible_lines:
+            return
+        self.log_output.appendPlainText("\n".join(visible_lines))
         if self._auto_scroll_main_log:
             self._scroll_main_log_to_latest()
         else:
-            self._unread_logs_count += len(lines)
+            self._unread_logs_count += len(visible_lines)
             self._update_scroll_to_bottom_btn_text()
 
     def _scroll_main_log_to_latest(self) -> None:
@@ -7290,17 +7636,61 @@ class MainWindow(QMainWindow):
         metrics.setContentsMargins(12, 12, 12, 12)
         metrics.setHorizontalSpacing(8)
         self.stat_labels: dict[str, QLabel] = {}
-        for column, (key, text) in enumerate((("total_tasks", "今日任务"), ("success_tasks", "成功"), ("failed_tasks", "失败"), ("timeout_tasks", "超时"))):
+        self.outreach_stat_labels: dict[str, QLabel] = {}
+        self.outreach_sub_labels: dict[str, QLabel] = {}
+
+        metric_specs = (
+            ("follows", "今日关注", "total_tasks", "今日任务:", "total_tasks"),
+            ("likes", "今日点赞", "success_tasks", "成功:", "success_tasks"),
+            ("dms", "今日私信", "failed_tasks", "回关招呼+回聊 · 失败:", "failed_tasks"),
+            ("active_accounts", "活跃 / 异常", "timeout_tasks", "超时:", "timeout_tasks"),
+        )
+        for column, (hero_key, caption, tone, sub_prefix, legacy_key) in enumerate(metric_specs):
             card = QFrame(objectName="metricCard")
-            card.setProperty("tone", key)
+            card.setProperty("tone", tone)
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(13, 10, 13, 10)
             card_layout.setSpacing(2)
-            card_layout.addWidget(QLabel(text, objectName="metricCaption"))
-            value = QLabel("0", objectName="metricValue")
-            card_layout.addWidget(value)
+            card_layout.addWidget(QLabel(caption, objectName="metricCaption"))
+            hero_value = QLabel("0", objectName="metricValue")
+            card_layout.addWidget(hero_value)
+            self.outreach_stat_labels[hero_key] = hero_value
+
+            sub_row = QHBoxLayout()
+            sub_row.setContentsMargins(0, 0, 0, 0)
+            sub_row.setSpacing(4)
+            sub_prefix_lbl = QLabel(sub_prefix)
+            sub_prefix_lbl.setStyleSheet("color: #64748B; font-size: 11px; font-weight: 500;")
+            legacy_lbl = QLabel("0")
+            legacy_lbl.setStyleSheet("color: #475569; font-size: 11px; font-weight: 700;")
+            self.stat_labels[legacy_key] = legacy_lbl
+            sub_row.addWidget(sub_prefix_lbl)
+            sub_row.addWidget(legacy_lbl)
+
+            if hero_key == "likes":
+                extra_lbl = QLabel("· 评/转: 0")
+                extra_lbl.setStyleSheet("color: #64748B; font-size: 11px;")
+                self.outreach_sub_labels["likes_extra"] = extra_lbl
+                sub_row.addWidget(extra_lbl)
+            elif hero_key == "active_accounts":
+                self.risk_highlight_label = QLabel("")
+                self.risk_highlight_label.setStyleSheet("color: #DC2626; font-size: 11px; font-weight: 700;")
+                self.risk_highlight_label.setVisible(False)
+                sub_row.addWidget(self.risk_highlight_label)
+                card.setCursor(Qt.CursorShape.PointingHandCursor)
+                card.setToolTip("点击直接筛选并查看【异常/限流/未登录】账号")
+                self.active_risk_card = card
+                card.mousePressEvent = (
+                    lambda event, _card=card: (
+                        self._set_status_filter("risk")
+                        if event.button() == Qt.MouseButton.LeftButton
+                        else QFrame.mousePressEvent(_card, event)
+                    )
+                )
+
+            sub_row.addStretch(1)
+            card_layout.addLayout(sub_row)
             metrics.addWidget(card, 0, column)
-            self.stat_labels[key] = value
         left.addWidget(overview)
 
         account_heading = QHBoxLayout()
@@ -7402,6 +7792,75 @@ class MainWindow(QMainWindow):
         group_layout.addWidget(self.btn_toggle_group_rotation)
 
         left.addWidget(group_bar)
+
+        # 状态快筛胶囊栏 + 关键字搜索框
+        self.status_filter_bar = QFrame(objectName="statusFilterBar")
+        self.status_filter_bar.setFixedHeight(36)
+        self.status_filter_bar.setStyleSheet("""
+            QFrame#statusFilterBar {
+                background: #FFFFFF;
+                border: 1px solid #E2E8F0;
+                border-radius: 8px;
+            }
+            QPushButton#statusFilterPill {
+                background: #F8FAFC;
+                color: #475569;
+                border: 1px solid #CBD5E1;
+                border-radius: 12px;
+                padding: 2px 10px;
+                font-size: 11px;
+                font-weight: 600;
+                min-height: 22px;
+            }
+            QPushButton#statusFilterPill:hover {
+                background: #EFF6FF;
+                color: #1D4ED8;
+                border-color: #93C5FD;
+            }
+            QPushButton#statusFilterPill:checked {
+                background: #EFF6FF;
+                color: #1D4ED8;
+                border-color: #2563EB;
+                font-weight: 700;
+            }
+        """)
+        status_filter_layout = QHBoxLayout(self.status_filter_bar)
+        status_filter_layout.setContentsMargins(10, 4, 10, 4)
+        status_filter_layout.setSpacing(6)
+
+        self.status_filter_group = QButtonGroup(self)
+        self.status_filter_group.setExclusive(True)
+        self.status_filter_buttons: dict[str, QPushButton] = {}
+        for mode_key, base_text in (
+            ("all", "全部"),
+            ("running", "运行中"),
+            ("risk", "异常/限流"),
+            ("done", "已达标"),
+            ("stopped", "已停止"),
+        ):
+            btn = QPushButton(f"{base_text} (0)")
+            btn.setObjectName("statusFilterPill")
+            btn.setCheckable(True)
+            btn.setChecked(mode_key == "all")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setProperty("baseLabel", base_text)
+            btn.clicked.connect(lambda _chk=False, m=mode_key: self._set_status_filter(m))
+            self.status_filter_group.addButton(btn)
+            self.status_filter_buttons[mode_key] = btn
+            status_filter_layout.addWidget(btn)
+
+        status_filter_layout.addStretch(1)
+
+        self.account_search_input = QLineEdit()
+        self.account_search_input.setPlaceholderText("🔍 搜索档案名 / @用户名 / 代理名…")
+        self.account_search_input.setClearButtonEnabled(True)
+        self.account_search_input.setMinimumHeight(26)
+        self.account_search_input.setFixedWidth(220)
+        self.account_search_input.setStyleSheet("font-size: 11px; padding: 2px 8px;")
+        self.account_search_input.textChanged.connect(lambda _text: self._account_search_debounce_timer.start())
+        status_filter_layout.addWidget(self.account_search_input)
+
+        left.addWidget(self.status_filter_bar)
 
         self.table = QTableWidget(0, len(self.HEADERS))
         self.table.setObjectName("accountTable")
@@ -7735,6 +8194,34 @@ class MainWindow(QMainWindow):
 
         tabs = QTabWidget(objectName="detailsTabs")
         self.details_tabs = tabs
+
+        log_tab_container = QWidget()
+        log_tab_layout = QVBoxLayout(log_tab_container)
+        log_tab_layout.setContentsMargins(6, 6, 6, 6)
+        log_tab_layout.setSpacing(6)
+
+        log_toolbar = QHBoxLayout()
+        log_toolbar.setContentsMargins(4, 0, 4, 0)
+        log_toolbar.setSpacing(10)
+
+        self.log_filter_selected_cb = QCheckBox("仅看当前选中账号")
+        self.log_filter_selected_cb.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.log_filter_selected_cb.setStyleSheet("font-size: 12px; font-weight: 600; color: #334155;")
+        self.log_filter_selected_cb.setToolTip("开启后，主控制台仅展示当前列表中已选账号相关的日志行")
+        self.log_filter_selected_cb.toggled.connect(lambda _chk: self._rebuild_main_log_view())
+        log_toolbar.addWidget(self.log_filter_selected_cb)
+
+        self.log_filter_level_combo = QComboBox()
+        self.log_filter_level_combo.setMinimumHeight(26)
+        self.log_filter_level_combo.setFixedWidth(220)
+        self.log_filter_level_combo.addItem("全部日志", "all")
+        self.log_filter_level_combo.addItem("仅看成功与产出 (✅➕👍🎉)", "success")
+        self.log_filter_level_combo.addItem("仅看告警与风控 (⚠️🚨❌🛑)", "alert")
+        self.log_filter_level_combo.currentIndexChanged.connect(lambda _idx: self._rebuild_main_log_view())
+        log_toolbar.addWidget(self.log_filter_level_combo)
+        log_toolbar.addStretch(1)
+        log_tab_layout.addLayout(log_toolbar)
+
         self.log_output = QPlainTextEdit()
         self.log_output.setObjectName("mainLogOutput")
         self.log_output.setReadOnly(True)
@@ -7779,7 +8266,8 @@ class MainWindow(QMainWindow):
         self.scroll_to_bottom_btn.installEventFilter(self)
         self.scroll_to_bottom_btn.hide()
 
-        tabs.addTab(self.log_output, "系统控制台日志")
+        log_tab_layout.addWidget(self.log_output, 1)
+        tabs.addTab(log_tab_container, "系统控制台日志")
         tabs.currentChanged.connect(self._on_details_tab_changed)
 
         self.activity_table = QTableWidget(0, 5)
@@ -8133,10 +8621,74 @@ class MainWindow(QMainWindow):
             f"自动化脚本 {version} 已激活。下一次启动自动化任务时生效。",
         )
 
+    def _refresh_overview_metrics(self) -> None:
+        summary = self._statistics if isinstance(self._statistics, dict) else {}
+        by_account = summary.get("by_account", {}) if isinstance(summary.get("by_account"), dict) else {}
+        records = getattr(self, "_last_account_records", []) or []
+
+        sum_follows = 0
+        sum_likes = 0
+        sum_dms = 0
+        sum_comments = 0
+        sum_retweets = 0
+        running_count = 0
+        risk_count = 0
+
+        seen_pids: set[str] = set()
+        for rec in records:
+            pid = str(getattr(rec, "profile_id", "") or "")
+            if not pid or pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+            acc = self._resolve_account_stats(rec, by_account)
+            sum_follows += int(acc.get("follows", 0) or 0)
+            sum_likes += int(acc.get("likes", 0) or 0)
+            sum_dms += int(acc.get("dms", 0) or acc.get("dm", 0) or 0)
+            sum_comments += int(acc.get("comments", 0) or 0)
+            sum_retweets += int(acc.get("retweets", 0) or 0)
+            bucket = self._classify_account_bucket(rec, by_account)
+            if bucket == "running":
+                running_count += 1
+            elif bucket == "risk":
+                risk_count += 1
+
+        total_follows = max(sum_follows, int(summary.get("follows", 0) or 0))
+        total_likes = max(sum_likes, int(summary.get("likes", 0) or 0))
+        total_dms = max(sum_dms, int(summary.get("dms", 0) or summary.get("dm", 0) or 0))
+        total_comments = max(sum_comments, int(summary.get("comments", 0) or 0))
+        total_retweets = max(sum_retweets, int(summary.get("retweets", 0) or 0))
+
+        if hasattr(self, "outreach_stat_labels"):
+            for k, val in (
+                ("follows", total_follows),
+                ("likes", total_likes),
+                ("dms", total_dms),
+                ("active_accounts", running_count),
+            ):
+                lbl = self.outreach_stat_labels.get(k)
+                if lbl is not None and lbl.text() != str(val):
+                    lbl.setText(str(val))
+        if hasattr(self, "outreach_sub_labels"):
+            extra_lbl = self.outreach_sub_labels.get("likes_extra")
+            if extra_lbl is not None:
+                extra_text = f"· 评/转: {total_comments + total_retweets}"
+                if extra_lbl.text() != extra_text:
+                    extra_lbl.setText(extra_text)
+        if hasattr(self, "risk_highlight_label"):
+            if risk_count > 0:
+                risk_text = f"⚠️ {risk_count} 个需处理"
+                if self.risk_highlight_label.text() != risk_text:
+                    self.risk_highlight_label.setText(risk_text)
+                if not self.risk_highlight_label.isVisible():
+                    self.risk_highlight_label.setVisible(True)
+            elif self.risk_highlight_label.isVisible():
+                self.risk_highlight_label.setVisible(False)
+
     def set_statistics(self, summary: dict[str, Any]) -> None:
         self._statistics = summary or {}
         for key, label in self.stat_labels.items():
             label.setText(str(self._statistics.get(key, 0)))
+        self._refresh_overview_metrics()
         self._update_mini_metrics()
 
     def set_activities(self, activities: list[dict[str, Any]]) -> None:
@@ -8274,6 +8826,90 @@ class MainWindow(QMainWindow):
         self.table.setCellWidget(row, 0, card)
         self.table.setRowHeight(row, 78)
 
+    def _set_status_filter(self, mode: str) -> None:
+        normalized = str(mode or "all")
+        if normalized not in ("all", "running", "risk", "done", "stopped"):
+            normalized = "all"
+        if hasattr(self, "status_filter_buttons") and normalized in self.status_filter_buttons:
+            btn = self.status_filter_buttons[normalized]
+            if not btn.isChecked():
+                btn.setChecked(True)
+        if self._status_filter_mode == normalized:
+            return
+        self._status_filter_mode = normalized
+        self.set_accounts(list(getattr(self, "_last_account_records", []) or []))
+
+    def _on_account_search_debounced(self) -> None:
+        text = self.account_search_input.text().strip().lower() if hasattr(self, "account_search_input") else ""
+        if text == self._account_search_text:
+            return
+        self._account_search_text = text
+        self.set_accounts(list(getattr(self, "_last_account_records", []) or []))
+
+    def _classify_account_bucket(self, record: AccountRow, by_account_stats: dict[str, Any]) -> str:
+        acct_status = str(getattr(record, "account_status", "") or "").upper()
+        login_status = str(getattr(record, "login_status", "") or "").upper()
+        if acct_status in {"RATE_LIMITED", "CHALLENGE_REQUIRED", "NOT_LOGGED_IN", "PAUSED"} or login_status in {
+            "NOT_LOGGED_IN",
+            "CHALLENGE_REQUIRED",
+            "INVALID",
+            "SUSPENDED",
+            "LOCKED",
+        }:
+            return "risk"
+        if bool(getattr(record, "automation_running", False)) or bool(getattr(record, "runtime_running", False)):
+            return "running"
+
+        stat = self._resolve_account_stats(record, by_account_stats)
+        progress_pct = int(stat.get("progress_pct", 0) or 0)
+        target_val = int(stat.get("target_val", 0) or 0)
+        if target_val <= 0:
+            runtime_cfg = getattr(self.controller, "runtime_config", None)
+            if runtime_cfg is not None and hasattr(runtime_cfg, "snapshot"):
+                try:
+                    snap = runtime_cfg.snapshot(str(record.profile_id)) or {}
+                    active = snap.get("active") if isinstance(snap.get("active"), dict) else snap
+                    if isinstance(active, dict):
+                        target_val = int(active.get("daily_task_limit") or 0)
+                except Exception:
+                    target_val = 0
+        completed_val = max(
+            int(stat.get("processed_count", 0) or 0),
+            int(stat.get("follows", 0) or 0) + int(stat.get("likes", 0) or 0) + int(stat.get("dms", 0) or 0),
+        )
+        if progress_pct >= 100 or (target_val > 0 and completed_val >= target_val):
+            return "done"
+        return "stopped"
+
+    @staticmethod
+    def _account_matches_search(record: AccountRow, query: str) -> bool:
+        if not query:
+            return True
+        haystack = " ".join(
+            str(part or "")
+            for part in (
+                getattr(record, "profile_name", ""),
+                getattr(record, "profile_id", ""),
+                getattr(record, "x_username", ""),
+                getattr(record, "proxy_name", ""),
+                getattr(record, "proxy_host", ""),
+            )
+        ).lower()
+        return query in haystack
+
+    def _update_status_filter_badges(self, records: list[AccountRow], by_account_stats: dict[str, Any]) -> None:
+        if not hasattr(self, "status_filter_buttons"):
+            return
+        counts = {"all": len(records), "running": 0, "risk": 0, "done": 0, "stopped": 0}
+        for rec in records:
+            bucket = self._classify_account_bucket(rec, by_account_stats)
+            counts[bucket] = counts.get(bucket, 0) + 1
+        for key, btn in self.status_filter_buttons.items():
+            base = str(btn.property("baseLabel") or key)
+            text = f"{base} ({counts.get(key, 0)})"
+            if btn.text() != text:
+                btn.setText(text)
+
     def set_accounts(self, records: list[AccountRow]) -> None:
         records = records or []
         self._last_account_records = records
@@ -8289,6 +8925,16 @@ class MainWindow(QMainWindow):
                     self.chat_account_combo.addItem(label, pid)
                     existing_ids.add(pid)
         by_account_stats = self._statistics.get("by_account", {}) if isinstance(self._statistics, dict) else {}
+        self._update_status_filter_badges(records, by_account_stats)
+        self._refresh_overview_metrics()
+
+        status_mode = getattr(self, "_status_filter_mode", "all") or "all"
+        search_text = getattr(self, "_account_search_text", "") or ""
+        filtered_records = [
+            rec for rec in records
+            if (status_mode == "all" or self._classify_account_bucket(rec, by_account_stats) == status_mode)
+            and self._account_matches_search(rec, search_text)
+        ]
 
         current_mode = self.group_filter_combo.currentData() if hasattr(self, "group_filter_combo") else "__ALL_FLAT__"
         if not current_mode:
@@ -8296,30 +8942,36 @@ class MainWindow(QMainWindow):
 
         clusters: list[dict[str, Any]] = []
         if current_mode == "__ALL_FLAT__":
-            displayed_records = records
+            displayed_records = filtered_records
             layout_signature: tuple[Any, ...] = (
                 current_mode,
                 self._group_version,
-                tuple(record.profile_id for record in records),
+                status_mode,
+                search_text,
+                tuple(record.profile_id for record in filtered_records),
                 (),
             )
         elif current_mode == "__ALL_GROUPED__":
-            clusters = self.controller.list_profile_groups(records) if hasattr(self.controller, "list_profile_groups") else []
+            clusters = self.controller.list_profile_groups(filtered_records) if hasattr(self.controller, "list_profile_groups") else []
             displayed_records = [r for g in clusters for r in g.get("records", [])]
             collapse_state = tuple((str(g.get("group_id") or ""), bool(g.get("collapsed", False))) for g in clusters)
             layout_signature = (
                 current_mode,
                 self._group_version,
+                status_mode,
+                search_text,
                 tuple(record.profile_id for record in displayed_records),
                 collapse_state,
             )
         else:
-            clusters = self.controller.list_profile_groups(records) if hasattr(self.controller, "list_profile_groups") else []
+            clusters = self.controller.list_profile_groups(filtered_records) if hasattr(self.controller, "list_profile_groups") else []
             matching = [g for g in clusters if g.get("group_id") == current_mode]
             displayed_records = matching[0]["records"] if matching else []
             layout_signature = (
                 current_mode,
                 self._group_version,
+                status_mode,
+                search_text,
                 tuple(record.profile_id for record in displayed_records),
                 (),
             )
@@ -8351,7 +9003,7 @@ class MainWindow(QMainWindow):
                     getattr(record, "following_count", None),
                     repr({key: by_account_stats.get(key) for key in (record.profile_id, record.x_account_id, record.x_username, record.profile_name)}),
                 )
-                for record in records
+                for record in filtered_records
             ),
         )
         if data_signature == self._account_view_signature:
@@ -8405,8 +9057,8 @@ class MainWindow(QMainWindow):
 
         try:
             if current_mode == "__ALL_FLAT__":
-                self.table.setRowCount(len(records))
-                for row, record in enumerate(records):
+                self.table.setRowCount(len(filtered_records))
+                for row, record in enumerate(filtered_records):
                     self._render_account_row(row, record, by_account_stats)
                     self.table.setRowHidden(row, False)
             elif current_mode == "__ALL_GROUPED__":
@@ -8543,12 +9195,12 @@ class MainWindow(QMainWindow):
     def _sync_group_collapse_signature(self, collapsed_overrides: dict[str, bool]) -> None:
         if not self._account_layout_signature or self._account_layout_signature[0] != "__ALL_GROUPED__":
             return
-        mode, group_ver, pid_tuple, collapse_state = self._account_layout_signature
+        *prefix, collapse_state = self._account_layout_signature
         new_collapse = tuple(
             (gid, collapsed_overrides.get(gid, is_col))
             for gid, is_col in collapse_state
         )
-        new_layout = (mode, group_ver, pid_tuple, new_collapse)
+        new_layout = (*prefix, new_collapse)
         self._account_layout_signature = new_layout
         if self._account_view_signature and len(self._account_view_signature) == 2:
             self._account_view_signature = (new_layout, self._account_view_signature[1])
@@ -8861,15 +9513,27 @@ class MainWindow(QMainWindow):
 
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
-    def _open_automation_config_async(self, target_id: str, account_name: str) -> None:
+    def _open_automation_config_async(
+        self,
+        target_id: str,
+        account_name: str,
+        target_ids: list[str] | None = None,
+    ) -> None:
         if target_id in self._config_load_in_flight:
             self.statusBar().showMessage("正在读取配置，请稍候…")
             return
         self._config_load_in_flight.add(target_id)
 
+        batch_ids = [str(pid) for pid in (target_ids or []) if str(pid)]
+
         # 💡 同步直接读取本地档案配置，杜绝异步回调覆写用户界面选项的竞态 Bug
         initial_cfg = self.controller.get_profile_task_config(target_id) if hasattr(self.controller, "get_profile_task_config") else {}
-        dialog = TaskConfigDialog(initial_cfg or {}, self, self._automation_engines_cache)
+        dialog = TaskConfigDialog(
+            initial_cfg or {},
+            self,
+            self._automation_engines_cache,
+            target_ids=batch_ids,
+        )
         self._config_dialogs[target_id] = dialog
         self.statusBar().showMessage("配置窗口已打开…")
 
@@ -8890,6 +9554,31 @@ class MainWindow(QMainWindow):
         if not accepted:
             return
         config = dialog.config()
+        if getattr(dialog, "save_only_mode", False) and len(batch_ids) > 1:
+            def save_batch() -> int:
+                applied = 0
+                for pid in batch_ids:
+                    per_cfg = dict(config)
+                    rec = self._account_rows_by_id.get(pid)
+                    per_cfg["account_tag"] = (rec.profile_name if rec else "") or pid
+                    if hasattr(self.controller, "set_profile_task_config"):
+                        self.controller.set_profile_task_config(pid, per_cfg)
+                    applied += 1
+                return applied
+
+            def on_batch_saved(count: int) -> None:
+                msg = f"[批量配置] 已保存并应用任务配置到 {count} 个已选账号"
+                self._log(msg)
+                self.statusBar().showMessage(msg, 5000)
+                self.refresh_account_view()
+
+            self._run_job(
+                f"批量保存配置到 {len(batch_ids)} 个账号",
+                save_batch,
+                on_batch_saved,
+            )
+            return
+
         config["account_tag"] = account_name
         is_scheduled = (config.get("schedule_mode") == "scheduled")
         job_label = f"保存定时排期：{account_name} ({target_id})" if is_scheduled else f"启动自动化引擎：{account_name} ({target_id})"
@@ -8900,6 +9589,7 @@ class MainWindow(QMainWindow):
         )
 
     def configure_and_run_automation(self, profile_id: str | None = None) -> None:
+        batch_ids: list[str] | None = None
         if isinstance(profile_id, str) and profile_id:
             target_id = profile_id
         else:
@@ -8909,14 +9599,15 @@ class MainWindow(QMainWindow):
                 return
             target_id = ids[0]
             if len(ids) > 1:
-                self.statusBar().showMessage(f"多选提示：正在为首个勾选档案 [{target_id}] 打开配置面板…", 4000)
+                batch_ids = ids
+                self.statusBar().showMessage(f"多选提示：正在为已选 {len(ids)} 个账号打开配置面板（可一键批量应用）…", 4000)
 
         if target_id in self._config_load_in_flight:
             self.statusBar().showMessage("正在读取配置，请稍候…")
             return
         record = self._account_rows_by_id.get(target_id)
         account_name = (record.profile_name if record else "") or target_id
-        self._open_automation_config_async(target_id, account_name)
+        self._open_automation_config_async(target_id, account_name, target_ids=batch_ids)
 
     def _run_selected_automation_control(self, label: str, function: Callable[[str], Any]) -> None:
         ids = self._require_selection(single=False)
@@ -9079,6 +9770,8 @@ class MainWindow(QMainWindow):
 
     def _account_selection_changed(self) -> None:
         ids = self.selected_profile_ids()
+        if hasattr(self, "log_filter_selected_cb") and self.log_filter_selected_cb.isChecked():
+            self._rebuild_main_log_view()
         id_set = set(ids)
         for row in range(self.table.rowCount()):
             card = self.table.cellWidget(row, 0)

@@ -915,7 +915,10 @@ class TelegramNotifier:
         )
 
     @staticmethod
-    def build_summary_report(accounts_data: list[dict[str, Any]]) -> str:
+    def build_summary_report(
+        accounts_data: list[dict[str, Any]],
+        source_ranking: Optional[list[dict[str, Any]]] = None,
+    ) -> str:
         """构建大盘全盘汇总战报."""
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         total_accounts = len(accounts_data)
@@ -965,6 +968,26 @@ class TelegramNotifier:
                     parts.append(f"粉丝 `{init_f}`➔`{fin_f}` ({diff_str})")
 
                 lines.append(f"{idx}. *[{name}]*{handle} " + " | ".join(parts))
+
+        ranking = source_ranking
+        if ranking is None:
+            try:
+                from agent.authenticity_learner import AuthenticityLearner
+                ranking = AuthenticityLearner.get_source_conversion_ranking(days=7, limit=5)
+            except Exception:
+                ranking = []
+
+        if ranking:
+            lines.append("")
+            lines.append("🏆 *近7天高回关来源 Top 5*：")
+            for idx, item in enumerate(ranking[:5], 1):
+                tag = str(item.get("source_tag") or "").strip().replace("`", "'")
+                if not tag:
+                    continue
+                fb = int(item.get("followed_back", 0) or 0)
+                settled = int(item.get("settled_count") or item.get("total_followed", 0) or 0)
+                rate = float(item.get("conversion_rate_pct", 0.0) or 0.0)
+                lines.append(f"{idx}. `{tag}` · 回关率 *{rate:.1f}%* ({fb}/{settled})")
 
         lines.append("━━━━━━━━━━━━━━━━━━")
         lines.append("ℹ️ _由老谷控制中心 2026 自动生成并推送_")

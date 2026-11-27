@@ -246,8 +246,10 @@ func (a *App) openBrowserWindowForRunningProfile(profile *BrowserProfile, extraL
 		"--disable-features=Translate,OptimizationHints,MediaRouter",
 		"--metrics-recording-only",
 
-		// === 内存稳定性与防 OOM 崩溃加固 (Anti-OOM & Memory Stability) ===
-		"--js-flags=--max-old-space-size=4096",        // 扩展 V8 JS 堆内存从默认约 1.4GB 扩充至 4GB，预防 SPA 复杂页面堆内存溢出
+		// === 内存稳定性与多开资源减负 (Anti-OOM & Multi-Instance Lean Runtime) ===
+		"--js-flags=--max-old-space-size=1536",        // 将 V8 JS 堆内存上限定为 1536MB，促使 V8 及时 GC，避免多开窗口膨胀
+		"--renderer-process-limit=4",                  // 限制单窗口渲染子进程数量，防多开进程爆炸
+		"--disk-cache-size=104857600",                 // 限制单窗口磁盘缓存上限为 100MB，防长期挂机写爆系统盘
 		"--disable-dev-shm-usage",                     // 避免共享内存 (/dev/shm) 不足引发崩溃
 		"--disable-gpu-memory-buffer-video-frames",    // 防止媒体流/视频帧缓冲持续占用渲染进程显存
 	}

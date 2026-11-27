@@ -4,6 +4,7 @@ from collections import deque
 from datetime import datetime
 import json
 import os
+import random
 import socket
 import sys
 import time
@@ -796,11 +797,22 @@ class TaskConfigDialog(QDialog):
         self.max_followers_per_target_input.setSuffix(" 人/博主")
         self.max_followers_per_target_input.setToolTip("每个目标博主最多扫描抓取多少位粉丝后自动切换到下一位目标博主。")
 
+        self.target_repliers_first_input = QCheckBox(
+            "优先切入博主近 2 条推文评论区高活鱼塘（再补充粉丝列表）"
+        )
+        self.target_repliers_first_input.setChecked(
+            True if active.get("target_repliers_first") is None else bool(active.get("target_repliers_first"))
+        )
+        self.target_repliers_first_input.setToolTip(
+            "开启后，扫描大博主前先采集其最新 1~2 条非置顶原创推文的近期互动评论者并优先破冰关注，显著提升回关率。"
+        )
+
         self.target_creators_widget = QWidget()
         target_layout = QVBoxLayout(self.target_creators_widget)
         target_layout.setContentsMargins(0, 0, 0, 0)
         target_layout.setSpacing(4)
         target_layout.addWidget(self.target_creators_input)
+        target_layout.addWidget(self.target_repliers_first_input)
         target_hint = QLabel("💡 支持填入多个目标博主（每行或逗号一个），系统将依次打开其粉丝列表深度探寻并过滤互动。")
         target_hint.setStyleSheet("color: #0284c7; font-size: 11px;")
         target_hint.setWordWrap(True)
@@ -2621,6 +2633,10 @@ class TaskConfigDialog(QDialog):
             )
         except (TypeError, ValueError):
             self.max_followers_per_target_input.setValue(50)
+        if hasattr(self, "target_repliers_first_input"):
+            self.target_repliers_first_input.setChecked(
+                True if active.get("target_repliers_first") is None else bool(active.get("target_repliers_first"))
+            )
         try:
             self.action_min_delay_input.setValue(
                 4.0 if active.get("action_min_delay") is None else float(active.get("action_min_delay"))
@@ -3136,6 +3152,7 @@ class TaskConfigDialog(QDialog):
                 "outreach_mode": "chat_only",
                 "target_creators": [],
                 "max_followers_per_target": 0,
+                "target_repliers_first": False,
                 "action_min_delay": min_delay,
                 "action_max_delay": max_delay,
                 "keyword": "",
@@ -3229,6 +3246,7 @@ class TaskConfigDialog(QDialog):
             "outreach_mode": mode,
             "target_creators": clean_target_creators(self.target_creators_input.toPlainText()),
             "max_followers_per_target": self.max_followers_per_target_input.value(),
+            "target_repliers_first": self.target_repliers_first_input.isChecked() if hasattr(self, "target_repliers_first_input") else True,
             "action_min_delay": min(float(self.action_min_delay_input.value()), float(self.action_max_delay_input.value())),
             "action_max_delay": max(float(self.action_min_delay_input.value()), float(self.action_max_delay_input.value())),
             "keyword": raw_kw,
@@ -6982,6 +7000,8 @@ class MainWindow(QMainWindow):
         self._account_search_debounce_timer.setSingleShot(True)
         self._account_search_debounce_timer.setInterval(150)
         self._account_search_debounce_timer.timeout.connect(self._on_account_search_debounced)
+        self._stagger_timers: list[QTimer] = []
+        self._stagger_generation: int = 0
         self._is_background_polling: bool = False
         self._main_log_history: deque[str] = deque(maxlen=1500)
         self._pending_log_lines: deque[str] = deque(maxlen=200)
@@ -9401,6 +9421,7 @@ class MainWindow(QMainWindow):
         self._run_profile_action("启动全部", self.controller.start_profile, [row.profile_id for row in self.controller.list_accounts()])
 
     def stop_all(self) -> None:
+        self.cancel_staggered_launches("用户触发全部停止")
         try:
             if hasattr(self.controller, "rotation_manager") and hasattr(self.controller.rotation_manager, "stop_all"):
                 self.controller.rotation_manager.stop_all()
@@ -9676,10 +9697,113 @@ class MainWindow(QMainWindow):
         if ids:
             self._run_job(f"{label}: {ids[0]}", lambda: self.controller.run_read_only_task(ids[0], task_type, params), lambda result: self._read_only_task_finished(label, ids[0], result))
 
+    def cancel_staggered_launches(self, reason: str = "") -> int:
+        """立即取消尚未触发的多号批量错峰启动等待队列."""
+        self._stagger_generation += 1
+        timers = list(getattr(self, "_stagger_timers", ()))
+        self._stagger_timers = []
+        cancelled = 0
+        for timer in timers:
+            try:
+                if timer.isActive():
+                    cancelled += 1
+                timer.stop()
+                timer.deleteLater()
+            except RuntimeError:
+                pass
+        if cancelled > 0 and reason and not getattr(self, "_closing", False):
+            self._log(f"🛑 [多号错峰] 已取消剩余 {cancelled} 个待启动账号排期（{reason}）")
+        return cancelled
+
+    def start_profiles_staggered(
+        self,
+        profile_ids: Any,
+        action_callable: Callable[[str], Any],
+        min_gap_sec: int = 25,
+        max_gap_sec: int = 75,
+    ) -> int:
+        """多号批量启动随机错峰调度器：第 1 个号立即启动，后续按 25~75 秒随机累计延迟依次触发."""
+        seen: set[str] = set()
+        ordered_ids: list[str] = []
+        for raw in profile_ids or ():
+            pid = str(raw).strip()
+            if pid and pid not in seen:
+                seen.add(pid)
+                ordered_ids.append(pid)
+        if not ordered_ids:
+            return 0
+
+        low_gap = max(0, int(min_gap_sec))
+        high_gap = max(low_gap, int(max_gap_sec))
+        if len(ordered_ids) == 1:
+            action_callable(ordered_ids[0])
+            return 1
+
+        # 新一轮批量启动前清理未触发的旧排期
+        self.cancel_staggered_launches()
+        generation = self._stagger_generation
+
+        delays_sec: list[int] = [0]
+        cumulative = 0
+        for _ in ordered_ids[1:]:
+            cumulative += random.randint(low_gap, high_gap)
+            delays_sec.append(cumulative)
+
+        schedule_preview = "，".join(
+            f"第 {idx} 个号将在 {delay} 秒后启动"
+            for idx, delay in enumerate(delays_sec[1:], start=2)
+        )
+        self._log(f"⏳ [多号错峰] 共 {len(ordered_ids)} 个账号，第 1 个号立即启动，{schedule_preview}…")
+
+        # 第 1 个账号 0 延迟立即启动
+        action_callable(ordered_ids[0])
+
+        # 后续第 2..N 个账号使用可取消的单次 QTimer 按累计随机错峰依次启动
+        for pid, delay_sec in zip(ordered_ids[1:], delays_sec[1:]):
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(max(0, int(delay_sec * 1000)))
+
+            def _fire(target_pid: str = pid, expected_gen: int = generation, bound_timer: QTimer = timer) -> None:
+                if bound_timer in self._stagger_timers:
+                    self._stagger_timers.remove(bound_timer)
+                try:
+                    bound_timer.deleteLater()
+                except RuntimeError:
+                    pass
+                if getattr(self, "_closing", False) or expected_gen != self._stagger_generation:
+                    return
+                action_callable(target_pid)
+
+            timer.timeout.connect(_fire)
+            self._stagger_timers.append(timer)
+            timer.start()
+
+        return len(ordered_ids)
+
     def _run_profile_action(self, label: str, function: Callable[[str], Any], ids: list[str] | None = None) -> None:
         selected = ids or self._require_selection()
         if selected:
             is_stop_action = "停止" in label or "stop" in label.lower()
+            if not is_stop_action and len(selected) > 1:
+                def dispatch_single(pid: str) -> None:
+                    if getattr(self, "_closing", False):
+                        return
+
+                    def safe_single() -> None:
+                        try:
+                            function(pid)
+                        except Exception as e:
+                            err_str = str(e)
+                            if "10061" in err_str or "拒绝" in err_str or "Cannot connect" in err_str or "not found" in err_str.lower() or "404" in err_str:
+                                return
+                            raise RuntimeError(f"档案 {pid} 操作失败: {err_str}") from e
+
+                    self._run_job(f"{label} ({pid})", safe_single, lambda _r: self.refresh_profiles())
+
+                self.start_profiles_staggered(selected, dispatch_single, min_gap_sec=25, max_gap_sec=75)
+                return
+
             def safe_action():
                 errors = []
                 for pid in selected:
@@ -10206,7 +10330,8 @@ class MainWindow(QMainWindow):
             return
         self._closing = True
 
-        # 1. 立即停止所有轮询定时器
+        # 1. 立即停止所有轮询定时器与未触发的错峰队列
+        self.cancel_staggered_launches("窗口关闭")
         if hasattr(self, "_log_tail_timer"):
             self._log_tail_timer.stop()
         if hasattr(self, "_log_idle_timer"):

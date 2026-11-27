@@ -45,7 +45,9 @@ func TestBuildBrowserLaunchArgsAlwaysInjectsRuntimeFingerprintProtection(t *test
 		"--disable-blink-features=AutomationControlled",
 		"--hide-crash-restore-bubble",
 		"--disable-background-networking",
-		"--js-flags=--max-old-space-size=4096",
+		"--js-flags=--max-old-space-size=1536",
+		"--renderer-process-limit=4",
+		"--disk-cache-size=104857600",
 		"--disable-dev-shm-usage",
 		"--disable-gpu-memory-buffer-video-frames",
 	} {

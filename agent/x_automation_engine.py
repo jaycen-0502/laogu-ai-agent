@@ -10,6 +10,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
+from difflib import SequenceMatcher
 import hashlib
 import json
 import logging
@@ -632,6 +633,52 @@ def generate_casual_tweet(
 
 
 # 内存私信去重缓存与多线程锁（保证 asyncio.to_thread 并发安全）
+class _RecentMessageGuard:
+    """轻量级本地近期私信/回关话术防复读池（按账号或全局滑动去重，拦截高相似套话）."""
+
+    def __init__(self, maxlen: int = 40):
+        self._maxlen = max(1, int(maxlen))
+        self._history: deque[str] = deque(maxlen=self._maxlen)
+        self._per_account: dict[str, deque[str]] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _normalize(text: str) -> str:
+        return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+    def _bucket(self, account_key: str = "") -> deque[str]:
+        key = (account_key or "").strip().lower()
+        if not key:
+            return self._history
+        bucket = self._per_account.get(key)
+        if bucket is None:
+            bucket = deque(maxlen=self._maxlen)
+            self._per_account[key] = bucket
+        return bucket
+
+    def is_too_similar(self, candidate: str, threshold: float = 0.72, account_key: str = "") -> bool:
+        norm = self._normalize(candidate)
+        if not norm:
+            return True
+        with self._lock:
+            bucket = self._bucket(account_key)
+            for old in bucket:
+                if SequenceMatcher(None, norm, old).ratio() >= threshold:
+                    return True
+            return False
+
+    def record(self, text: str, account_key: str = "") -> None:
+        norm = self._normalize(text)
+        if not norm:
+            return
+        with self._lock:
+            bucket = self._bucket(account_key)
+            bucket.append(norm)
+            if account_key and bucket is not self._history:
+                self._history.append(norm)
+
+
+_RECENT_DM_GUARD = _RecentMessageGuard(maxlen=40)
 _RECENT_DMS_CACHE: list[str] = []
 _DM_CACHE_LOCK = threading.Lock()
 
@@ -645,6 +692,7 @@ def generate_ai_dm_icebreaker(
     custom_api_key: str = "",
     custom_base_url: str = "",
     temperature: float = 0.85,
+    anti_repeat_hint: str = "",
 ) -> str:
     """结合博主资料、近期推文与本地 AI 角色人设，动态生成千人千面私信破冰语"""
     global _RECENT_DMS_CACHE
@@ -662,6 +710,7 @@ def generate_ai_dm_icebreaker(
 
     clean_bio = (bio or "").strip()[:180]
     tweet_snippets = " | ".join([t.strip().replace("\n", " ")[:100] for t in (recent_tweets or []) if t.strip()][:2])
+    clean_hint = (anti_repeat_hint or "").strip()
 
     if persona_system_prompt and persona_system_prompt.strip():
         system_prompt = (
@@ -679,6 +728,8 @@ def generate_ai_dm_icebreaker(
             "Refer subtly to the user's bio or recent tweets. Keep it under 40 Japanese characters. "
             "Never use pushy sales language, never include links or promotional words. Output ONLY the message text."
         )
+    if clean_hint:
+        system_prompt += f"\n- {clean_hint}"
 
     user_prompt = (
         f"Task: Generate a natural, friendly 1-sentence Twitter direct message (DM) icebreaker in polite yet warm Japanese.\n"
@@ -689,17 +740,24 @@ def generate_ai_dm_icebreaker(
     if tweet_snippets:
         user_prompt += f"Recent dynamic: {tweet_snippets}\n"
     user_prompt += "Requirements: Under 45 Japanese characters. Output ONLY the final Japanese message without quotes or commentary."
+    if clean_hint:
+        user_prompt += f" {clean_hint}"
 
     # 1. 默认优先走控制中心服务端云端隧道（中继代调，密钥100%留存服务端）
     if not (custom_api_key and custom_base_url):
         try:
             dm_hint = f"{persona_system_prompt}\n{clean_bio}\n{tweet_snippets}".strip()
             dm_lang = _detect_reply_language(dm_hint) if dm_hint else "auto"
+            effective_persona = (
+                f"{persona_system_prompt or ''}\n{clean_hint}".strip()
+                if clean_hint
+                else (persona_system_prompt or "")
+            )
             backend_payload = {
                 "account_id": handle or "default",
                 "scenario": "dm_icebreaker",
                 "target_language": dm_lang,
-                "persona_system_prompt": persona_system_prompt or "",
+                "persona_system_prompt": effective_persona,
                 "target_tweet_content": f"@{handle} {clean_bio} {tweet_snippets}".strip(),
                 "custom_model": models[0] if models else None,
                 "temperature": temperature,
@@ -708,8 +766,9 @@ def generate_ai_dm_icebreaker(
             if b_text:
                 clean_text = b_text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
                 with _DM_CACHE_LOCK:
-                    if clean_text and clean_text not in _RECENT_DMS_CACHE:
-                        _RECENT_DMS_CACHE.append(clean_text)
+                    if clean_text and (clean_hint or clean_text not in _RECENT_DMS_CACHE):
+                        if clean_text not in _RECENT_DMS_CACHE:
+                            _RECENT_DMS_CACHE.append(clean_text)
                         if len(_RECENT_DMS_CACHE) > 50:
                             _RECENT_DMS_CACHE.pop(0)
                         _safe_engine_log(f"  └─ 🤖 [控制中心云端破冰生成]: \"{clean_text}\"")
@@ -736,8 +795,9 @@ def generate_ai_dm_icebreaker(
             if raw_text:
                 clean_text = raw_text.strip().replace('"', '').replace('「', '').replace('」', '').replace('\n', ' ')
                 with _DM_CACHE_LOCK:
-                    if clean_text and clean_text not in _RECENT_DMS_CACHE:
-                        _RECENT_DMS_CACHE.append(clean_text)
+                    if clean_text and (clean_hint or clean_text not in _RECENT_DMS_CACHE):
+                        if clean_text not in _RECENT_DMS_CACHE:
+                            _RECENT_DMS_CACHE.append(clean_text)
                         if len(_RECENT_DMS_CACHE) > 50:
                             _RECENT_DMS_CACHE.pop(0)
                         _safe_engine_log(f"  └─ 🤖 [AI 私信破冰生成]: \"{clean_text}\"")
@@ -938,6 +998,7 @@ def generate_ai_followback_greeting(
     custom_api_key: str = "",
     custom_base_url: str = "",
     temperature: float = 0.85,
+    anti_repeat_hint: str = "",
 ) -> str:
     """根据自定义话术模版或 AI 人设，向回关博主生成专属私信打招呼文本"""
     clean_tpl = (custom_template or "").strip()
@@ -952,6 +1013,7 @@ def generate_ai_followback_greeting(
     remote_cfg = fetch_remote_router_config()
     API_KEY = custom_api_key or remote_cfg.get("api_key") or os.environ.get("ROUTER_API_KEY", "")
     BASE_URL = custom_base_url or remote_cfg.get("base_url") or os.environ.get("ROUTER_BASE_URL", "")
+    clean_hint = (anti_repeat_hint or "").strip()
 
     if isinstance(custom_model, str) and custom_model.strip():
         models = [custom_model.strip()]
@@ -975,21 +1037,30 @@ def generate_ai_followback_greeting(
             "Write a warm, casual greeting DM thanking someone who just followed you back. "
             "Under 40 Japanese characters. Output ONLY the message text."
         )
+    if clean_hint:
+        system_prompt += f"\n- {clean_hint}"
 
     user_prompt = (
         f"Task: Generate a warm, casual Twitter greeting DM thanking blogger @{handle} for following back.\n"
         f"Requirements: Under 40 Japanese characters. Friendly, polite, natural. Output ONLY the message text in Japanese."
     )
+    if clean_hint:
+        user_prompt += f" {clean_hint}"
 
     # 1. 默认优先走控制中心服务端云端隧道（中继代调，密钥100%留存服务端）
     if not (custom_api_key and custom_base_url):
         try:
             fb_lang = _detect_reply_language(persona_system_prompt) if persona_system_prompt else "auto"
+            effective_persona = (
+                f"{persona_system_prompt or ''}\n{clean_hint}".strip()
+                if clean_hint
+                else (persona_system_prompt or "")
+            )
             backend_payload = {
                 "account_id": handle or "default",
                 "scenario": "dm_followback",
                 "target_language": fb_lang,
-                "persona_system_prompt": persona_system_prompt or "",
+                "persona_system_prompt": effective_persona,
                 "target_tweet_content": f"@{handle} 回关打招呼感谢",
                 "custom_model": models[0] if models else None,
                 "temperature": temperature,
@@ -1123,6 +1194,7 @@ class AutomationConfig:
     # --- 扫博主粉丝模式 & 频控延时配置 ---
     target_creators: list[str] = field(default_factory=list)
     max_followers_per_target: int = 50
+    target_repliers_first: bool = True
     action_min_delay: float = 4.0
     action_max_delay: float = 8.0
     allow_follow: bool = True
@@ -1353,6 +1425,7 @@ class AutomationConfig:
             authenticity_min_score=integer("authenticity_min_score", 60, 0, 100),
             target_creators=target_creators,
             max_followers_per_target=integer("max_followers_per_target", 50, 1, 10_000),
+            target_repliers_first=boolean("target_repliers_first", True),
             action_min_delay=min_d,
             action_max_delay=max_d,
             allow_follow=False if outreach_mode == "chat_only" else boolean("allow_follow", True),
@@ -3199,7 +3272,8 @@ class XAutomationEngine:
             if not composer:
                 return False
 
-            # 6. AI 动态生成独一无二的破冰语句 (或使用传入的打招呼话术)
+            # 6. AI 动态生成独一无二的破冰语句 (或使用传入的打招呼话术)，含本地防复读校验
+            anti_repeat_prompt = "请换一种完全不同的自然开场白与表达句式，不要重复常见套话"
             if custom_direct_text and custom_direct_text.strip():
                 icebreaker = custom_direct_text.strip()
             else:
@@ -3219,6 +3293,22 @@ class XAutomationEngine:
                     "",
                     custom_temp,
                 )
+                for _retry_idx in range(2):
+                    if not _RECENT_DM_GUARD.is_too_similar(icebreaker, account_key=self.tag):
+                        break
+                    self._print(f"  └─ 🔄 [话术防复读] 破冰语与近期发送高度相似，正在第 {_retry_idx + 1} 次更换句式重写...")
+                    icebreaker = await asyncio.to_thread(
+                        generate_ai_dm_icebreaker,
+                        handle,
+                        bio,
+                        recent_tweets,
+                        custom_prompt,
+                        custom_model or None,
+                        "",
+                        "",
+                        min(1.0, custom_temp + 0.12),
+                        anti_repeat_prompt,
+                    )
 
             # 7. 拟人打字与短句连续送出（支持智能分段与退格纠错）
             burst_ok = await self._send_dm_with_human_bursting(
@@ -3229,8 +3319,9 @@ class XAutomationEngine:
                 return False
             await asyncio.sleep(random.uniform(2.0, 3.5))
 
-            # 9. 记录动作与成功审计
+            # 9. 记录动作、近期话术防复读入池与成功审计
             self._record_action("dm", target_key)
+            _RECENT_DM_GUARD.record(icebreaker, account_key=self.tag)
             self._print(f"  └─ ✉️ [私信发送成功] 成功向博主 @{handle} 送达破冰私信: \"{icebreaker}\"")
 
             # 10. 检查是否触碰平台单日限额
@@ -3603,6 +3694,22 @@ class XAutomationEngine:
                         "",
                         custom_temp,
                     )
+                    anti_repeat_prompt = "请换一种完全不同的自然开场白与表达句式，不要重复常见套话"
+                    for _retry_idx in range(2):
+                        if not _RECENT_DM_GUARD.is_too_similar(greeting_text, account_key=self.tag):
+                            break
+                        self._print(f"  └─ 🔄 [话术防复读] 回关问候与近期历史相似，正在第 {_retry_idx + 1} 次换句重写...")
+                        greeting_text = await asyncio.to_thread(
+                            generate_ai_followback_greeting,
+                            handle,
+                            custom_tpl,
+                            custom_prompt,
+                            custom_model or None,
+                            "",
+                            "",
+                            min(1.0, custom_temp + 0.12),
+                            anti_repeat_prompt,
+                        )
 
                     sent_ok = await self._send_ai_dm_icebreaker(
                         page,
@@ -7252,6 +7359,7 @@ class XAutomationEngine:
                                     target_handle=handle,
                                     action_type="follow",
                                     features=getattr(self, "_current_profile_features", []) or [],
+                                    source_tag=self._current_source_tag(self._active_config),
                                 )
                             except Exception:
                                 pass
@@ -8727,6 +8835,7 @@ class XAutomationEngine:
                                                             target_handle=handle,
                                                             action_type="follow",
                                                             features=c_feats,
+                                                            source_tag=self._current_source_tag(config),
                                                         )
                                                     except Exception:
                                                         pass
@@ -9685,6 +9794,159 @@ class XAutomationEngine:
         total_actions = replied_count + greeted_count
         return total_actions, 0, 0, total_actions
 
+    def _current_source_tag(self, config: AutomationConfig | None = None, creator_handle: str = "") -> str:
+        """构建当前拓客来源标签 (kw:<关键词> 或 creator:@<博主handle>)."""
+        active_creator = str(creator_handle or getattr(self, "_current_target_creator", "") or "").strip().lstrip("@")
+        if active_creator:
+            return f"creator:@{active_creator}"
+        cfg = config or self._active_config
+        if cfg:
+            kw = str(getattr(cfg, "keyword", "") or "").strip()
+            if kw:
+                return f"kw:{kw}"
+        return ""
+
+    async def _harvest_creator_recent_repliers(
+        self,
+        page: Any,
+        creator_handle: str,
+        config: AutomationConfig,
+        max_candidates: int = 10,
+    ) -> list[str]:
+        """切入目标博主近 1~2 条非置顶/非转推原创推文的评论区，采集高活真实同好."""
+        clean_creator = creator_handle.strip().lstrip("@")
+        if not clean_creator:
+            return []
+        creator_lower = clean_creator.lower()
+        my_handle_lower = getattr(self, "my_username", "").lower()
+        processed_handles = getattr(self, "_session_processed_handles", set())
+        rejected_handles = getattr(self, "_scout_rejected_handles", set())
+        reserved_paths = {
+            "home", "explore", "notifications", "messages", "i",
+            "settings", "search", "compose", "tos", "privacy",
+        }
+        repliers: list[str] = []
+        seen_lower: set[str] = set()
+        sub_page = None
+
+        try:
+            self._print(f"  └─ 🔥 [高活鱼塘] 正在探测 @{clean_creator} 最近 1~2 条推文评论区...")
+            sub_page = await page.context.new_page()
+            await self._prepare_sub_page(sub_page, config)
+            await self._safe_goto(sub_page, f"https://x.com/{clean_creator}", timeout=15000)
+            await asyncio.sleep(random.uniform(1.8, 2.8))
+
+            articles = await sub_page.query_selector_all("article")
+            recent_tweet_urls: list[str] = []
+            seen_urls: set[str] = set()
+            for art in (articles or [])[:10]:
+                if len(recent_tweet_urls) >= 2:
+                    break
+                if await self._is_promoted_tweet(art):
+                    continue
+                try:
+                    social_ctx = await art.query_selector('[data-testid="socialContext"]')
+                    if social_ctx and hasattr(social_ctx, "inner_text"):
+                        ctx_txt = (await social_ctx.inner_text() or "").lower()
+                        if any(k in ctx_txt for k in ("pinned", "置顶", "固定", "reposted", "retweeted", "转推", "リポスト")):
+                            continue
+                except Exception:
+                    pass
+
+                status_links = await art.query_selector_all('a[href*="/status/"]')
+                for sl in status_links or []:
+                    href = (await sl.get_attribute("href") or "").strip()
+                    href_low = href.lower()
+                    if f"/{creator_lower}/status/" not in href_low:
+                        continue
+                    if any(skip in href_low for skip in ("/photo/", "/video/", "/analytics", "/retweets", "/likes")):
+                        continue
+                    full_url = f"https://x.com{href.split('?')[0]}" if href.startswith("/") else href.split("?")[0]
+                    if full_url not in seen_urls:
+                        seen_urls.add(full_url)
+                        recent_tweet_urls.append(full_url)
+                        break
+
+            for tweet_url in recent_tweet_urls:
+                if len(repliers) >= max_candidates:
+                    break
+                await self._safe_goto(sub_page, tweet_url, timeout=15000)
+                await asyncio.sleep(random.uniform(1.8, 2.8))
+                await self._scroll_with_control(sub_page, distance=random.randint(360, 560))
+                await asyncio.sleep(random.uniform(1.0, 1.8))
+
+                reply_articles = await sub_page.query_selector_all("article")
+                for r_art in (reply_articles or [])[:25]:
+                    if len(repliers) >= max_candidates:
+                        break
+                    try:
+                        if hasattr(r_art, "query_selector") and await r_art.query_selector('svg[data-testid="icon-lock"]'):
+                            continue
+                    except Exception:
+                        pass
+
+                    author_link = await r_art.query_selector('div[data-testid="User-Name"] a[href^="/"]')
+                    if not author_link:
+                        continue
+                    href = (await author_link.get_attribute("href") or "").strip()
+                    cand_handle = href.strip("/").split("/")[0].split("?")[0].lstrip("@")
+                    cand_lower = cand_handle.lower()
+                    if (
+                        not cand_handle
+                        or cand_lower in reserved_paths
+                        or cand_lower == creator_lower
+                        or (my_handle_lower and cand_lower == my_handle_lower)
+                        or cand_lower in seen_lower
+                        or cand_lower in processed_handles
+                        or cand_lower in rejected_handles
+                    ):
+                        continue
+                    if getattr(self, "history_pool", None) and self.history_pool.is_visited(self.tag, cand_lower):
+                        continue
+
+                    art_text = await r_art.inner_text() if hasattr(r_art, "inner_text") else ""
+                    if getattr(config, "blacklist_filter_enabled", True) and getattr(config, "blacklist_words", None):
+                        is_bl, _ = check_user_blacklist(
+                            {"display_name": cand_handle, "screen_name": cand_handle, "bio": art_text, "recent_tweets": [art_text]},
+                            config.blacklist_words,
+                            config.check_options,
+                        )
+                        if is_bl:
+                            continue
+
+                    is_bad, _ = AccountFilterGuard.check_candidate_account(
+                        name=cand_handle,
+                        handle=cand_handle,
+                        card_or_dom_text=art_text,
+                        config=config,
+                    )
+                    if is_bad:
+                        continue
+
+                    seen_lower.add(cand_lower)
+                    repliers.append(cand_handle)
+
+            if repliers:
+                self._print(f"  └─ 🎯 [高活鱼塘] 从 @{clean_creator} 近帖评论区精准捕获 {len(repliers)} 位高活候选: {', '.join('@' + h for h in repliers)}")
+            else:
+                self._print(f"  └─ ℹ️ [高活鱼塘] @{clean_creator} 近帖评论区暂无符合条件的新目标，直接切换粉丝列表")
+            return repliers[:max_candidates]
+        except CONTROL_EXCEPTION_TYPES:
+            raise
+        except Exception as err:
+            self._print(f"  └─ ⚠️ [高活鱼塘] 探测 @{clean_creator} 评论区异常，回退粉丝列表: {err}")
+            return []
+        finally:
+            if sub_page is not None:
+                try:
+                    await sub_page.close()
+                except Exception:
+                    pass
+            try:
+                await self._ensure_page_focus_emulation(page)
+            except Exception:
+                pass
+
     async def _run_target_followers_batch(
         self,
         page: Any,
@@ -9715,6 +9977,8 @@ class XAutomationEngine:
             self._target_creator_idx = 0
         if not hasattr(self, "_creator_scanned_counts"):
             self._creator_scanned_counts = {}
+        if not hasattr(self, "_creator_repliers_harvested"):
+            self._creator_repliers_harvested = set()
 
         if self._target_creator_idx >= len(target_creators):
             self._target_creator_idx = 0
@@ -9744,291 +10008,310 @@ class XAutomationEngine:
                 self._target_creator_idx = (curr_idx + 1) % len(target_creators)
                 continue
 
-            self._print(f"\n──────────────────────────────────────────")
-            self._print(f"🎯 [目标博主 #{curr_idx + 1}/{len(target_creators)}] 正在探寻 @{creator_handle} 的粉丝列表 (当前已处理 {already_scanned}/{config.max_followers_per_target} 人)...")
-            target_followers_url = f"https://x.com/{creator_handle}/followers"
-
+            self._current_target_creator = creator_handle
             try:
-                await self._safe_goto(page, target_followers_url, timeout=15000)
-                await asyncio.sleep(random.uniform(2.5, 3.5))
-            except CONTROL_EXCEPTION_TYPES:
-                raise
-            except Exception as nav_err:
-                self._print(f"⚠️ 无法打开博主 @{creator_handle} 的粉丝页 ({nav_err})，跳过该博主")
-                self._target_creator_idx = (curr_idx + 1) % len(target_creators)
-                continue
+                pending_priority_candidates: list[str] = []
+                if getattr(config, "target_repliers_first", True) and creator_key not in self._creator_repliers_harvested:
+                    self._creator_repliers_harvested.add(creator_key)
+                    pending_priority_candidates = await self._harvest_creator_recent_repliers(
+                        page, creator_handle, config, max_candidates=random.randint(6, 10)
+                    )
 
-            # 检查博主账号状态（是否冻结/私密等）
-            try:
-                empty_state = await page.query_selector('div[data-testid="emptyState"], div[data-testid="empty_state"], div[data-testid="error-detail"]')
-                state_text = (await empty_state.inner_text() or "").strip() if empty_state and hasattr(empty_state, "inner_text") else ""
-                if not state_text:
-                    primary_col = await page.query_selector('div[data-testid="primaryColumn"]')
-                    if primary_col and hasattr(primary_col, "inner_text"):
-                        p_txt = (await primary_col.inner_text() or "")
-                        state_text = p_txt[:500]
-                if state_text and any(w in state_text.lower() for w in ["凍結", "suspended", "アカウントは停止", "doesn’t exist", "doesn't exist", "存在しません", "非公開"]):
-                    self._print(f"🔒 博主 @{creator_handle} 粉丝列表未公开、受保护或账号异常，跳过")
+                self._print(f"\n──────────────────────────────────────────")
+                self._print(f"🎯 [目标博主 #{curr_idx + 1}/{len(target_creators)}] 正在探寻 @{creator_handle} 的粉丝列表 (当前已处理 {already_scanned}/{config.max_followers_per_target} 人)...")
+                target_followers_url = f"https://x.com/{creator_handle}/followers"
+
+                try:
+                    await self._safe_goto(page, target_followers_url, timeout=15000)
+                    await asyncio.sleep(random.uniform(2.5, 3.5))
+                except CONTROL_EXCEPTION_TYPES:
+                    raise
+                except Exception as nav_err:
+                    self._print(f"⚠️ 无法打开博主 @{creator_handle} 的粉丝页 ({nav_err})，跳过该博主")
                     self._target_creator_idx = (curr_idx + 1) % len(target_creators)
                     continue
-            except Exception:
-                pass
 
-            # 等待粉丝列表元素加载
-            try:
-                await page.wait_for_selector('div[data-testid="UserCell"], [data-testid="UserCell"], div[data-testid="empty_state"]', timeout=8000)
-            except Exception:
-                pass
-
-            empty_scrolls = 0
-            accumulated_scroll_px = 0
-
-            while self._creator_scanned_counts.get(creator_key, 0) < config.max_followers_per_target:
-                if exec_count >= batch_limit or (current_total_exec + exec_count) >= config.daily_task_limit:
-                    break
-
-                await self._assert_no_challenge(page)
-                consecutive_follows = await self._execute_follow_burst_protection(consecutive_follows, config)
-
-                user_cells = []
+                # 检查博主账号状态（是否冻结/私密等）
                 try:
-                    user_cells = await page.query_selector_all('div[data-testid="UserCell"], [data-testid="UserCell"]')
-                except Exception:
-                    user_cells = []
-
-                if not user_cells:
-                    if await self._check_and_handle_retry(page):
-                        try:
-                            user_cells = await page.query_selector_all('div[data-testid="UserCell"], [data-testid="UserCell"]')
-                        except Exception:
-                            user_cells = []
-
-                if not user_cells:
-                    empty_scrolls += 1
-                    if empty_scrolls >= 6:
-                        self._print(f"ℹ️ 博主 @{creator_handle} 的粉丝列表未加载出数据或已触底，切换至下一目标博主")
+                    empty_state = await page.query_selector('div[data-testid="emptyState"], div[data-testid="empty_state"], div[data-testid="error-detail"]')
+                    state_text = (await empty_state.inner_text() or "").strip() if empty_state and hasattr(empty_state, "inner_text") else ""
+                    if not state_text:
+                        primary_col = await page.query_selector('div[data-testid="primaryColumn"]')
+                        if primary_col and hasattr(primary_col, "inner_text"):
+                            p_txt = (await primary_col.inner_text() or "")
+                            state_text = p_txt[:500]
+                    if state_text and any(w in state_text.lower() for w in ["凍結", "suspended", "アカウントは停止", "doesn’t exist", "doesn't exist", "存在しません", "非公開"]):
+                        self._print(f"🔒 博主 @{creator_handle} 粉丝列表未公开、受保护或账号异常，跳过")
                         self._target_creator_idx = (curr_idx + 1) % len(target_creators)
+                        continue
+                except Exception:
+                    pass
+
+                # 等待粉丝列表元素加载
+                try:
+                    await page.wait_for_selector('div[data-testid="UserCell"], [data-testid="UserCell"], div[data-testid="empty_state"]', timeout=8000)
+                except Exception:
+                    pass
+
+                empty_scrolls = 0
+                accumulated_scroll_px = 0
+
+                while self._creator_scanned_counts.get(creator_key, 0) < config.max_followers_per_target:
+                    if exec_count >= batch_limit or (current_total_exec + exec_count) >= config.daily_task_limit:
                         break
-                    scroll_dist = random.randint(280, 480)
-                    await self._scroll_with_control(page, distance=scroll_dist)
-                    accumulated_scroll_px += scroll_dist
-                    await asyncio.sleep(random.uniform(1.5, 2.5))
-                    continue
 
-                views_count += len(user_cells)
+                    await self._assert_no_challenge(page)
+                    consecutive_follows = await self._execute_follow_burst_protection(consecutive_follows, config)
 
-                # 第一阶段：在当前粉丝列表页面提取符合 Phase 1 初筛的候选人名单（绝不在此期间跳离页面，杜绝 DOM 上下文 Stale 销毁）
-                screen_candidates: list[str] = []
-                for cell in user_cells:
+                    user_cells = []
                     try:
-                        if hasattr(cell, "evaluate"):
-                            if not await cell.evaluate("el => el.isConnected"):
-                                continue
+                        user_cells = await page.query_selector_all('div[data-testid="UserCell"], [data-testid="UserCell"]')
                     except Exception:
+                        user_cells = []
+
+                    if not user_cells and not pending_priority_candidates:
+                        if await self._check_and_handle_retry(page):
+                            try:
+                                user_cells = await page.query_selector_all('div[data-testid="UserCell"], [data-testid="UserCell"]')
+                            except Exception:
+                                user_cells = []
+
+                    if not user_cells and not pending_priority_candidates:
+                        empty_scrolls += 1
+                        if empty_scrolls >= 6:
+                            self._print(f"ℹ️ 博主 @{creator_handle} 的粉丝列表未加载出数据或已触底，切换至下一目标博主")
+                            self._target_creator_idx = (curr_idx + 1) % len(target_creators)
+                            break
+                        scroll_dist = random.randint(280, 480)
+                        await self._scroll_with_control(page, distance=scroll_dist)
+                        accumulated_scroll_px += scroll_dist
+                        await asyncio.sleep(random.uniform(1.5, 2.5))
                         continue
 
-                    user_link = await cell.query_selector('a[href^="/"][role="link"]')
-                    if not user_link:
-                        continue
+                    views_count += len(user_cells)
 
-                    href = await user_link.get_attribute("href") or ""
-                    cand_handle = href.strip("/").split("/")[0].split("?")[0].lstrip("@")
+                    # 第一阶段：优先合并评论区高活候选人至队首，再提取当前粉丝列表通过 Phase 1 初筛的候选人名单
+                    screen_candidates: list[str] = []
+                    if pending_priority_candidates:
+                        for pri_h in pending_priority_candidates:
+                            pri_low = pri_h.lower()
+                            if pri_low not in processed_handles:
+                                screen_candidates.append(pri_h)
+                                processed_handles.add(pri_low)
+                        pending_priority_candidates.clear()
 
-                    if not cand_handle or cand_handle.lower() == getattr(self, "my_username", "").lower():
-                        continue
-
-                    cand_lower = cand_handle.lower()
-                    if cand_lower in processed_handles:
-                        continue
-
-                    if cand_lower in self._scout_rejected_handles:
-                        reason = self._scout_rejection_reasons.get(cand_lower, "底层透视淘汰")
-                        self._print(f"  └─ ⚡ [透视秒筛] 跳过粉丝 @{cand_handle}: {reason}")
-                        processed_handles.add(cand_lower)
-                        continue
-
-                    # 1. 锁推私密号识别
-                    try:
-                        if hasattr(cell, "query_selector") and await cell.query_selector('svg[data-testid="icon-lock"]'):
-                            self._print(f"  └─ 🔒 [前置跳过] 粉丝 @{cand_handle} 为私密锁推号，跳过")
-                            processed_handles.add(cand_lower)
-                            continue
-                    except Exception:
-                        pass
-
-                    # 2. 检查是否已关注 / 申请中
-                    unfollow_btn = await cell.query_selector('button[data-testid$="-unfollow"], button[data-testid*="pending"], button[data-testid*="-cancel"]')
-                    if unfollow_btn:
-                        processed_handles.add(cand_lower)
-                        continue
-
-                    # 3. 提取 UserCell 初步文本并核验黑名单（Phase 1: 毫秒级初筛）
-                    cell_text = await cell.inner_text() if hasattr(cell, "inner_text") else ""
-                    raw_lines = [l.strip() for l in cell_text.split("\n") if l.strip()]
-                    ui_buttons = {"Follow", "Following", "Follows you", "フォロー", "フォロー中", "フォローされています", "关注", "正在关注", "关注了你"}
-                    lines = [l for l in raw_lines if l not in ui_buttons]
-                    display_name = lines[0] if lines else cand_handle
-                    bio_snippet = " ".join(lines[2:]) if len(lines) > 2 else ""
-
-                    if getattr(config, "blacklist_filter_enabled", True) and getattr(config, "blacklist_words", None):
-                        cell_user_data = {
-                            "display_name": display_name,
-                            "screen_name": cand_handle,
-                            "bio": bio_snippet,
-                            "recent_tweets": [],
-                        }
-                        is_cell_bl, cell_hit_word = check_user_blacklist(
-                            cell_user_data,
-                            config.blacklist_words,
-                            config.check_options,
-                        )
-                        if is_cell_bl:
-                            self._print(f"  └─ 🚫 [黑名单一票否决] 粉丝 @{cand_handle} 名片命中敏感词 '{cell_hit_word}'，严禁操作，跳过")
-                            processed_handles.add(cand_lower)
-                            if getattr(self, "history_pool", None):
-                                self.history_pool.mark_visited(self.tag, cand_lower)
-                            continue
-
-                    # 4. 账号基础过滤（蓝勾认证等）
-                    cell_verified = False
-                    if hasattr(cell, "query_selector"):
+                    for cell in user_cells:
                         try:
-                            cell_verified = (await cell.query_selector('svg[data-testid="icon-verified"], [data-testid="icon-verified"]')) is not None
+                            if hasattr(cell, "evaluate"):
+                                if not await cell.evaluate("el => el.isConnected"):
+                                    continue
+                        except Exception:
+                            continue
+
+                        user_link = await cell.query_selector('a[href^="/"][role="link"]')
+                        if not user_link:
+                            continue
+
+                        href = await user_link.get_attribute("href") or ""
+                        cand_handle = href.strip("/").split("/")[0].split("?")[0].lstrip("@")
+
+                        if not cand_handle or cand_handle.lower() == getattr(self, "my_username", "").lower():
+                            continue
+
+                        cand_lower = cand_handle.lower()
+                        if cand_lower in processed_handles:
+                            continue
+
+                        if cand_lower in self._scout_rejected_handles:
+                            reason = self._scout_rejection_reasons.get(cand_lower, "底层透视淘汰")
+                            self._print(f"  └─ ⚡ [透视秒筛] 跳过粉丝 @{cand_handle}: {reason}")
+                            processed_handles.add(cand_lower)
+                            continue
+
+                        # 1. 锁推私密号识别
+                        try:
+                            if hasattr(cell, "query_selector") and await cell.query_selector('svg[data-testid="icon-lock"]'):
+                                self._print(f"  └─ 🔒 [前置跳过] 粉丝 @{cand_handle} 为私密锁推号，跳过")
+                                processed_handles.add(cand_lower)
+                                continue
                         except Exception:
                             pass
-                    user_info = self.user_cache.get(cand_lower, {})
-                    is_bad, bad_reason = AccountFilterGuard.check_candidate_account(
-                        name=display_name,
-                        handle=cand_handle,
-                        card_or_dom_text=cell_text,
-                        has_verified_badge=cell_verified,
-                        config=config,
-                        user_url=user_info.get("website", ""),
-                        urls=user_info.get("urls", []),
-                    )
-                    if is_bad:
-                        self._print(f"  └─ ⏩ 跳过粉丝 @{cand_handle}: {bad_reason}")
-                        processed_handles.add(cand_lower)
-                        continue
 
-                    # 5. 本地去重历史
-                    if getattr(self, "history_pool", None) and self.history_pool.is_visited(self.tag, cand_lower):
-                        processed_handles.add(cand_lower)
-                        continue
+                        # 2. 检查是否已关注 / 申请中
+                        unfollow_btn = await cell.query_selector('button[data-testid$="-unfollow"], button[data-testid*="pending"], button[data-testid*="-cancel"]')
+                        if unfollow_btn:
+                            processed_handles.add(cand_lower)
+                            continue
 
-                    # 初筛通过，加入待互动名单
-                    screen_candidates.append(cand_handle)
-                    processed_handles.add(cand_lower)
+                        # 3. 提取 UserCell 初步文本并核验黑名单（Phase 1: 毫秒级初筛）
+                        cell_text = await cell.inner_text() if hasattr(cell, "inner_text") else ""
+                        raw_lines = [l.strip() for l in cell_text.split("\n") if l.strip()]
+                        ui_buttons = {"Follow", "Following", "Follows you", "フォロー", "フォロー中", "フォローされています", "关注", "正在关注", "关注了你"}
+                        lines = [l for l in raw_lines if l not in ui_buttons]
+                        display_name = lines[0] if lines else cand_handle
+                        bio_snippet = " ".join(lines[2:]) if len(lines) > 2 else ""
 
-                found_new_candidate = len(screen_candidates) > 0
+                        if getattr(config, "blacklist_filter_enabled", True) and getattr(config, "blacklist_words", None):
+                            cell_user_data = {
+                                "display_name": display_name,
+                                "screen_name": cand_handle,
+                                "bio": bio_snippet,
+                                "recent_tweets": [],
+                            }
+                            is_cell_bl, cell_hit_word = check_user_blacklist(
+                                cell_user_data,
+                                config.blacklist_words,
+                                config.check_options,
+                            )
+                            if is_cell_bl:
+                                self._print(f"  └─ 🚫 [黑名单一票否决] 粉丝 @{cand_handle} 名片命中敏感词 '{cell_hit_word}'，严禁操作，跳过")
+                                processed_handles.add(cand_lower)
+                                if getattr(self, "history_pool", None):
+                                    self.history_pool.mark_visited(self.tag, cand_lower)
+                                continue
 
-                # 第二阶段：依次访问当前视口初筛通过的候选人主页，完成 Phase 2 终审与建联互动
-                for cand_handle in screen_candidates:
-                    if (
-                        self._creator_scanned_counts.get(creator_key, 0) >= config.max_followers_per_target
-                        or exec_count >= batch_limit
-                        or (current_total_exec + exec_count) >= config.daily_task_limit
-                    ):
-                        break
-
-                    cand_lower = cand_handle.lower()
-
-                    # 补齐关键防风控锁：工作室云端认领独占锁（防止矩阵多账号撞车同一粉丝）
-                    allowed, claim_reason = await self._cloud_claim_target(cand_handle, config)
-                    if not allowed:
-                        self._print(f"  └─ ☁️ [云端去重] 粉丝 @{cand_handle} 已被矩阵其他账号认领，跳过")
-                        continue
-
-                    # 访问粉丝个人主页深度抓取推文并做 Phase 2 完整终审与互动（改用子标签页模式，保全主页面 DOM 与滚动游标）
-                    self._print(f"  └─ 🚶 拜访粉丝 @{cand_handle} 主页（准备核验推文与执行互动）...")
-                    sub_page = None
-                    p_followed, p_likes = False, 0
-                    try:
-                        sub_page = await page.context.new_page()
-                        await self._prepare_sub_page(sub_page, config)
-                        await self._safe_goto(sub_page, f"https://x.com/{cand_handle}", timeout=15000)
-                        await asyncio.sleep(random.uniform(1.8, 3.0))
-                        p_followed, p_likes = await self._interact_on_profile_page_simple(sub_page, cand_handle)
-                    except CONTROL_EXCEPTION_TYPES:
-                        raise
-                    except Exception as goto_err:
-                        self._print(f"  └─ ⚠️ 无法打开粉丝 @{cand_handle} 主页: {goto_err}")
-                    finally:
-                        if sub_page is not None:
+                        # 4. 账号基础过滤（蓝勾认证等）
+                        cell_verified = False
+                        if hasattr(cell, "query_selector"):
                             try:
-                                await sub_page.close()
+                                cell_verified = (await cell.query_selector('svg[data-testid="icon-verified"], [data-testid="icon-verified"]')) is not None
                             except Exception:
                                 pass
-                        await self._ensure_page_focus_emulation(page)
+                        user_info = self.user_cache.get(cand_lower, {})
+                        is_bad, bad_reason = AccountFilterGuard.check_candidate_account(
+                            name=display_name,
+                            handle=cand_handle,
+                            card_or_dom_text=cell_text,
+                            has_verified_badge=cell_verified,
+                            config=config,
+                            user_url=user_info.get("website", ""),
+                            urls=user_info.get("urls", []),
+                        )
+                        if is_bad:
+                            self._print(f"  └─ ⏩ 跳过粉丝 @{cand_handle}: {bad_reason}")
+                            processed_handles.add(cand_lower)
+                            continue
 
-                    # 累加该目标博主已处理粉丝计数
-                    self._creator_scanned_counts[creator_key] = self._creator_scanned_counts.get(creator_key, 0) + 1
+                        # 5. 本地去重历史
+                        if getattr(self, "history_pool", None) and self.history_pool.is_visited(self.tag, cand_lower):
+                            processed_handles.add(cand_lower)
+                            continue
 
-                    if p_followed or p_likes > 0:
-                        if p_followed:
-                            follows_count += 1
-                            consecutive_follows += 1
-                        likes_count += p_likes
-                        exec_count += 1
+                        # 初筛通过，加入待互动名单
+                        screen_candidates.append(cand_handle)
+                        processed_handles.add(cand_lower)
 
-                        # 云端去重确认
-                        await self._cloud_confirm_target(cand_handle, config)
+                    found_new_candidate = len(screen_candidates) > 0
 
-                        # 动作与频控延时区间
-                        min_delay = max(1.0, float(getattr(config, "action_min_delay", 4.0)))
-                        max_delay = max(min_delay, float(getattr(config, "action_max_delay", 8.0)))
-                        action_delay = random.uniform(min_delay, max_delay)
-                        self._print(f"  └─ ⏱️ [频控休整] 随机等待 {action_delay:.1f} 秒 (设定区间: {min_delay}~{max_delay}s)...")
-                        await self._sleep_with_control(action_delay)
+                    # 第二阶段：依次访问当前视口初筛通过的候选人主页，完成 Phase 2 终审与建联互动
+                    for cand_handle in screen_candidates:
+                        if (
+                            self._creator_scanned_counts.get(creator_key, 0) >= config.max_followers_per_target
+                            or exec_count >= batch_limit
+                            or (current_total_exec + exec_count) >= config.daily_task_limit
+                        ):
+                            break
 
-                # 第三阶段：滚屏与触底检测（彻底根治死循环滚动）
-                if not found_new_candidate:
-                    empty_scrolls += 1
+                        cand_lower = cand_handle.lower()
 
-                    # 探测页面当前滚动高度
-                    prev_scroll_h = 0
-                    try:
-                        if hasattr(page, "evaluate"):
-                            prev_scroll_h = await page.evaluate("() => document.body.scrollHeight")
-                    except Exception:
-                        pass
+                        # 补齐关键防风控锁：工作室云端认领独占锁（防止矩阵多账号撞车同一粉丝）
+                        allowed, claim_reason = await self._cloud_claim_target(cand_handle, config)
+                        if not allowed:
+                            self._print(f"  └─ ☁️ [云端去重] 粉丝 @{cand_handle} 已被矩阵其他账号认领，跳过")
+                            continue
 
-                    scroll_dist = random.randint(380, 520)
-                    await self._scroll_with_control(page, distance=scroll_dist)
-                    accumulated_scroll_px += scroll_dist
-                    await asyncio.sleep(random.uniform(2.0, 3.0))
+                        # 访问粉丝个人主页深度抓取推文并做 Phase 2 完整终审与互动（改用子标签页模式，保全主页面 DOM 与滚动游标）
+                        self._print(f"  └─ 🚶 拜访粉丝 @{cand_handle} 主页（准备核验推文与执行互动）...")
+                        sub_page = None
+                        p_followed, p_likes = False, 0
+                        try:
+                            sub_page = await page.context.new_page()
+                            await self._prepare_sub_page(sub_page, config)
+                            await self._safe_goto(sub_page, f"https://x.com/{cand_handle}", timeout=15000)
+                            await asyncio.sleep(random.uniform(1.8, 3.0))
+                            p_followed, p_likes = await self._interact_on_profile_page_simple(sub_page, cand_handle)
+                        except CONTROL_EXCEPTION_TYPES:
+                            raise
+                        except Exception as goto_err:
+                            self._print(f"  └─ ⚠️ 无法打开粉丝 @{cand_handle} 主页: {goto_err}")
+                        finally:
+                            if sub_page is not None:
+                                try:
+                                    await sub_page.close()
+                                except Exception:
+                                    pass
+                            await self._ensure_page_focus_emulation(page)
 
-                    curr_scroll_h = 0
-                    try:
-                        if hasattr(page, "evaluate"):
-                            curr_scroll_h = await page.evaluate("() => document.body.scrollHeight")
-                    except Exception:
-                        pass
+                        # 累加该目标博主已处理粉丝计数
+                        self._creator_scanned_counts[creator_key] = self._creator_scanned_counts.get(creator_key, 0) + 1
 
-                    # 触底双重判定：连续 6 次滚屏无新候选人，且页面高度停止增长（已到底部）
-                    if empty_scrolls >= 6:
-                        await asyncio.sleep(1.5)
+                        if p_followed or p_likes > 0:
+                            if p_followed:
+                                follows_count += 1
+                                consecutive_follows += 1
+                            likes_count += p_likes
+                            exec_count += 1
+
+                            # 云端去重确认
+                            await self._cloud_confirm_target(cand_handle, config)
+
+                            # 动作与频控延时区间
+                            min_delay = max(1.0, float(getattr(config, "action_min_delay", 4.0)))
+                            max_delay = max(min_delay, float(getattr(config, "action_max_delay", 8.0)))
+                            action_delay = random.uniform(min_delay, max_delay)
+                            self._print(f"  └─ ⏱️ [频控休整] 随机等待 {action_delay:.1f} 秒 (设定区间: {min_delay}~{max_delay}s)...")
+                            await self._sleep_with_control(action_delay)
+
+                    # 第三阶段：滚屏与触底检测（彻底根治死循环滚动）
+                    if not found_new_candidate:
+                        empty_scrolls += 1
+
+                        # 探测页面当前滚动高度
+                        prev_scroll_h = 0
+                        try:
+                            if hasattr(page, "evaluate"):
+                                prev_scroll_h = await page.evaluate("() => document.body.scrollHeight")
+                        except Exception:
+                            pass
+
+                        scroll_dist = random.randint(380, 520)
+                        await self._scroll_with_control(page, distance=scroll_dist)
+                        accumulated_scroll_px += scroll_dist
+                        await asyncio.sleep(random.uniform(2.0, 3.0))
+
+                        curr_scroll_h = 0
                         try:
                             if hasattr(page, "evaluate"):
                                 curr_scroll_h = await page.evaluate("() => document.body.scrollHeight")
                         except Exception:
                             pass
-                        if curr_scroll_h == prev_scroll_h or curr_scroll_h == 0:
-                            self._print(f"ℹ️ 博主 @{creator_handle} 的粉丝已全部探寻完毕（页面触底且无新内容），切换至下一目标博主")
-                            self._target_creator_idx = (curr_idx + 1) % len(target_creators)
-                            break
-                else:
-                    empty_scrolls = 0
-                    scroll_dist = random.randint(280, 450)
-                    await self._scroll_with_control(page, distance=scroll_dist)
-                    accumulated_scroll_px += scroll_dist
-                    await asyncio.sleep(random.uniform(1.5, 2.2))
 
-            # 若当前博主达到配额，推进到下一个博主
-            if self._creator_scanned_counts.get(creator_key, 0) >= config.max_followers_per_target:
-                self._print(f"✅ 目标博主 @{creator_handle} 达到单博主扫描上限 ({config.max_followers_per_target} 人)，成功完成！")
-                self._target_creator_idx = (curr_idx + 1) % len(target_creators)
-                await self._maybe_purge_renderer_memory(page, force=True)
+                        # 触底双重判定：连续 6 次滚屏无新候选人，且页面高度停止增长（已到底部）
+                        if empty_scrolls >= 6:
+                            await asyncio.sleep(1.5)
+                            try:
+                                if hasattr(page, "evaluate"):
+                                    curr_scroll_h = await page.evaluate("() => document.body.scrollHeight")
+                            except Exception:
+                                pass
+                            if curr_scroll_h == prev_scroll_h or curr_scroll_h == 0:
+                                self._print(f"ℹ️ 博主 @{creator_handle} 的粉丝已全部探寻完毕（页面触底且无新内容），切换至下一目标博主")
+                                self._target_creator_idx = (curr_idx + 1) % len(target_creators)
+                                break
+                    else:
+                        empty_scrolls = 0
+                        scroll_dist = random.randint(280, 450)
+                        await self._scroll_with_control(page, distance=scroll_dist)
+                        accumulated_scroll_px += scroll_dist
+                        await asyncio.sleep(random.uniform(1.5, 2.2))
+
+                # 若当前博主达到配额，推进到下一个博主
+                if self._creator_scanned_counts.get(creator_key, 0) >= config.max_followers_per_target:
+                    self._print(f"✅ 目标博主 @{creator_handle} 达到单博主扫描上限 ({config.max_followers_per_target} 人)，成功完成！")
+                    self._target_creator_idx = (curr_idx + 1) % len(target_creators)
+                    await self._maybe_purge_renderer_memory(page, force=True)
+            finally:
+                self._current_target_creator = ""
 
         return exec_count, likes_count, follows_count, views_count
 

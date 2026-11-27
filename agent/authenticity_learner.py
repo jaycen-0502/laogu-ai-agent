@@ -116,10 +116,15 @@ class AuthenticityLearner:
                 interacted_at DATETIME NOT NULL,
                 check_after DATETIME NOT NULL,
                 extracted_features TEXT,            -- JSON 字符串
-                settled_at DATETIME
+                settled_at DATETIME,
+                source_tag TEXT DEFAULT ''
             );
             """)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(interaction_feedback)")}
+            if "source_tag" not in cols:
+                conn.execute("ALTER TABLE interaction_feedback ADD COLUMN source_tag TEXT DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_status_check ON interaction_feedback(status, check_after);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_source_tag ON interaction_feedback(source_tag);")
 
             # 预热默认生活锚点词
             for anchor in ADULT_LIFE_ANCHORS:
@@ -226,7 +231,8 @@ class AuthenticityLearner:
         profile_tag: str,
         target_handle: str,
         action_type: str,
-        features: List[str]
+        features: List[str],
+        source_tag: str = ""
     ):
         """记录互动过的博主，进入 48 小时复核跟踪池"""
         cls.init_db()
@@ -234,14 +240,15 @@ class AuthenticityLearner:
         check_after = (now + timedelta(hours=48)).strftime('%Y-%m-%d %H:%M:%S')
         now_str = now.strftime('%Y-%m-%d %H:%M:%S')
         clean_handle = target_handle.lstrip('@').strip().lower()
+        clean_source_tag = str(source_tag or "").strip()[:200]
 
         try:
             conn = sqlite3.connect(LEARNING_DB_PATH, timeout=5.0)
             with conn:
                 conn.execute("""
-                INSERT INTO interaction_feedback (profile_tag, target_handle, action_type, status, interacted_at, check_after, extracted_features)
-                VALUES (?, ?, ?, 'pending', ?, ?, ?);
-                """, (profile_tag, clean_handle, action_type, now_str, check_after, json.dumps(features, ensure_ascii=False)))
+                INSERT INTO interaction_feedback (profile_tag, target_handle, action_type, status, interacted_at, check_after, extracted_features, source_tag)
+                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?);
+                """, (profile_tag, clean_handle, action_type, now_str, check_after, json.dumps(features, ensure_ascii=False), clean_source_tag))
             conn.close()
         except Exception as err:
             print(f"  └─ ⚠️ [自学习记录失败] {err}")
@@ -371,6 +378,60 @@ class AuthenticityLearner:
         except Exception as e:
             stats["error"] = str(e)
         return stats
+
+    @classmethod
+    def get_source_conversion_ranking(cls, days: int = 7, limit: int = 10) -> List[Dict[str, Any]]:
+        """按来源标签（关键词/目标博主）统计近 N 天回关转化率排行，按回关率降序返回."""
+        cls.init_db()
+        window_days = max(1, int(days or 7))
+        max_rows = max(1, int(limit or 10))
+        cutoff_str = (datetime.now(timezone.utc) - timedelta(days=window_days)).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            conn = sqlite3.connect(LEARNING_DB_PATH, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT
+                    source_tag,
+                    COUNT(*) AS total_followed,
+                    SUM(CASE WHEN status = 'followed_back' THEN 1 ELSE 0 END) AS followed_back,
+                    SUM(CASE WHEN status = 'ignored' THEN 1 ELSE 0 END) AS ignored_count,
+                    SUM(CASE WHEN status IN ('followed_back', 'ignored') THEN 1 ELSE 0 END) AS settled_count
+                FROM interaction_feedback
+                WHERE TRIM(COALESCE(source_tag, '')) != ''
+                  AND interacted_at >= ?
+                GROUP BY source_tag
+                HAVING settled_count > 0
+                ORDER BY
+                    (CAST(followed_back AS REAL) / settled_count) DESC,
+                    followed_back DESC,
+                    total_followed DESC
+                LIMIT ?;
+                """,
+                (cutoff_str, max_rows),
+            )
+            results: List[Dict[str, Any]] = []
+            for r in cur.fetchall():
+                settled = int(r["settled_count"] or 0)
+                fb = int(r["followed_back"] or 0)
+                total_f = int(r["total_followed"] or 0)
+                ignored = int(r["ignored_count"] or 0)
+                rate = round((fb / settled) * 100.0, 1) if settled > 0 else 0.0
+                results.append(
+                    {
+                        "source_tag": str(r["source_tag"] or ""),
+                        "total_followed": total_f,
+                        "settled_count": settled,
+                        "followed_back": fb,
+                        "ignored_count": ignored,
+                        "conversion_rate_pct": rate,
+                    }
+                )
+            conn.close()
+            return results
+        except Exception:
+            return []
 
     @classmethod
     def extract_handle_from_input(cls, target_input: str) -> str:

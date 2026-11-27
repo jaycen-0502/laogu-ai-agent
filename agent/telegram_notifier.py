@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import threading
+import time
 import urllib.request
 import urllib.parse
 from dataclasses import dataclass, asdict
@@ -258,6 +261,8 @@ class TelegramNotifier:
             pass
 
         desc_lower = desc.lower()
+        if "conflict" in desc_lower or "terminated by other getupdates" in desc_lower:
+            return "Telegram 接口冲突 (409 Conflict)：多端正在同时轮询同一机器人，请稍后重试或配置个人专属 Bot Token。"
         if "chat not found" in desc_lower:
             return (
                 "Telegram 报错: 未找到该 Chat ID 对应的会话 (chat not found)。\n\n"
@@ -589,7 +594,19 @@ class TelegramNotifier:
                 body_err = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 pass
-            return False, {}, self._format_telegram_api_error(body_err or str(exc))
+            parsed_err: dict[str, Any] = {}
+            if body_err:
+                try:
+                    raw_obj = json.loads(body_err)
+                    if isinstance(raw_obj, dict):
+                        parsed_err = raw_obj
+                except Exception:
+                    pass
+            if not parsed_err:
+                parsed_err = {"ok": False, "error_code": int(getattr(exc, "code", 0) or 0), "description": body_err or str(exc)}
+            elif getattr(exc, "code", None) and "error_code" not in parsed_err:
+                parsed_err["error_code"] = int(exc.code)
+            return False, parsed_err, self._format_telegram_api_error(body_err or str(exc))
         except urllib.error.URLError as exc:
             err_reason = str(exc.reason)
             logger.warning("Telegram API 网络连接失败: %s", err_reason)
@@ -677,6 +694,112 @@ class TelegramNotifier:
                     "username": str(from_u.get("username") or "").strip(),
                 })
         return users
+
+    def get_bot_username(self, bot_token: str = "", proxy_url: str = "") -> str:
+        """获取当前有效机器人 username（去掉 @）；若默认官方 Bot 调用失败则兜底返回 xchengxutz_bot."""
+        token = (bot_token or self.config.get_effective_token()).strip()
+        proxy = (proxy_url if proxy_url != "" else self.config.proxy_url).strip()
+        if not proxy:
+            proxy = get_local_active_proxy()
+
+        ok, res, _ = self._call_telegram_api(
+            endpoint="getMe",
+            bot_token=token,
+            proxy_url=proxy,
+            timeout=8,
+        )
+        if ok and isinstance(res, dict):
+            uname = str(res.get("username") or "").strip().lstrip("@")
+            if uname:
+                return uname
+        if token == DEFAULT_OFFICIAL_BOT_TOKEN:
+            return DEFAULT_OFFICIAL_BOT_USERNAME.lstrip("@")
+        return ""
+
+    def poll_bind_chat_id(
+        self,
+        bind_code: str,
+        bot_token: str = "",
+        proxy_url: str = "",
+        timeout_sec: int = 60,
+        stop_event: Optional[threading.Event] = None,
+    ) -> dict[str, Any]:
+        """携带一次性绑定码静默轮询 getUpdates，精准匹配点击 Start 的用户避免多人串号."""
+        clean_code = str(bind_code or "").strip()
+        if not clean_code:
+            return {"ok": False, "error": "绑定码不能为空，无法启动安全绑定轮询。"}
+
+        token = (bot_token or self.config.get_effective_token()).strip()
+        proxy = (proxy_url if proxy_url != "" else self.config.proxy_url).strip()
+        if not proxy:
+            proxy = get_local_active_proxy()
+
+        total_timeout = max(1, int(timeout_sec or 60))
+        deadline = time.monotonic() + total_timeout
+        code_pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(clean_code)}(?![A-Za-z0-9_])")
+
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return {"ok": False, "cancelled": True, "error": "已取消绑定等待。"}
+
+            ok, res, err_msg = self._call_telegram_api(
+                endpoint="getUpdates",
+                params={"limit": 30, "timeout": 0},
+                bot_token=token,
+                proxy_url=proxy,
+                timeout=8,
+            )
+
+            if not ok:
+                err_code = res.get("error_code") if isinstance(res, dict) else None
+                desc_text = str(res.get("description") if isinstance(res, dict) else "")
+                err_blob = f"{err_msg} {desc_text}".lower()
+                if err_code == 409 or "409" in err_blob or "conflict" in err_blob:
+                    return {
+                        "ok": False,
+                        "error_code": 409,
+                        "error": "检测到多端正在同时轮询同一 Bot（409 Conflict），请稍后重试，或切换为个人专属 Bot Token 后再绑定。",
+                    }
+            elif isinstance(res, list):
+                for update in reversed(res):
+                    if not isinstance(update, dict):
+                        continue
+                    msg = (
+                        update.get("message")
+                        or update.get("edited_message")
+                        or (update.get("callback_query") or {}).get("message")
+                        or {}
+                    )
+                    text = str(msg.get("text") or "").strip()
+                    if not text:
+                        continue
+                    if text == f"/start {clean_code}" or code_pattern.search(text):
+                        chat = msg.get("chat") or msg.get("from") or {}
+                        chat_id = str(chat.get("id") or "").strip()
+                        username = str(chat.get("username") or "").strip()
+                        first_name = str(chat.get("first_name") or "").strip()
+                        if chat_id:
+                            return {
+                                "ok": True,
+                                "chat_id": chat_id,
+                                "username": username,
+                                "first_name": first_name,
+                            }
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            wait_sec = min(2.0, remaining)
+            if stop_event is not None:
+                if stop_event.wait(wait_sec):
+                    return {"ok": False, "cancelled": True, "error": "已取消绑定等待。"}
+            else:
+                time.sleep(wait_sec)
+
+        return {
+            "ok": False,
+            "error": "等待超时：未检测到你在 Telegram 中点击【Start / 开始】，请点击后重试。",
+        }
 
     def auto_detect_chat_id(
         self,

@@ -20,6 +20,7 @@ import urllib.request
 from uuid import uuid4
 
 from common.crypto_engine import decrypt_engine_code, is_encrypted_engine
+from common.release import VERSION
 
 from agent.account_discovery import AccountDiscovery
 from agent.account_registry import AccountRecord, AccountRegistry
@@ -2674,6 +2675,234 @@ class DesktopController:
                 current_cfg.proxy_url = str(res["proxy_used"]).strip()
             self.telegram_notifier.save_config(current_cfg)
         return res
+
+    def get_telegram_bot_username(
+        self,
+        bot_token: str = "",
+        proxy_url: str = "",
+        use_custom: bool = False,
+    ) -> str:
+        """透传获取当前有效 Telegram 机器人 username（不含 @）."""
+        token = bot_token.strip() if (use_custom and bot_token.strip()) else ""
+        return self.telegram_notifier.get_bot_username(bot_token=token, proxy_url=proxy_url.strip())
+
+    def poll_telegram_bind_chat_id(
+        self,
+        bind_code: str,
+        bot_token: str = "",
+        proxy_url: str = "",
+        use_custom: bool = False,
+        timeout_sec: int = 60,
+        stop_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """透传带一次性绑定码的 Telegram 静默轮询绑定."""
+        token = bot_token.strip() if (use_custom and bot_token.strip()) else ""
+        return self.telegram_notifier.poll_bind_chat_id(
+            bind_code=bind_code,
+            bot_token=token,
+            proxy_url=proxy_url.strip(),
+            timeout_sec=timeout_sec,
+            stop_event=stop_event,
+        )
+
+    # ================= 整套工作区配置导出备份与恢复 =================
+
+    _BACKUP_SENSITIVE_KEYS = frozenset({
+        "dm_password",
+        "direct_message_password",
+        "studio_token",
+        "cloud_dedup_studio_token",
+        "custom_api_key",
+        "api_key",
+        "password",
+        "token",
+        "secret",
+        "bot_token",
+        "agent_token",
+        "license_key",
+    })
+
+    @classmethod
+    def _sanitize_backup_mapping(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            cleaned: dict[str, Any] = {}
+            for k, v in data.items():
+                if str(k).strip().lower() in cls._BACKUP_SENSITIVE_KEYS:
+                    continue
+                cleaned[k] = cls._sanitize_backup_mapping(v)
+            return cleaned
+        if isinstance(data, list):
+            return [cls._sanitize_backup_mapping(item) for item in data]
+        return data
+
+    def export_workspace_backup(self, target_path: str | Path) -> dict[str, Any]:
+        """打包导出账号任务配置（自动剔除敏感凭据）、黑名单、AI 人设与自定义分组为单一 JSON 文件."""
+        dest = Path(target_path)
+        raw_tasks = self.runtime_config.all() if hasattr(self.runtime_config, "all") else {}
+        sanitized_tasks = self._sanitize_backup_mapping(raw_tasks if isinstance(raw_tasks, dict) else {})
+
+        blacklist_cfg = self.get_blacklist_config()
+        raw_personas = self.get_account_personas_config()
+        sanitized_personas = self._sanitize_backup_mapping(raw_personas if isinstance(raw_personas, dict) else {})
+
+        with self.group_store._lock:
+            groups_snapshot = {
+                "custom_groups": [g.to_dict() for g in self.group_store.list_custom_groups()],
+                "profile_to_group": dict(getattr(self.group_store, "_profile_to_group", {})),
+                "collapsed_groups": sorted(getattr(self.group_store, "_collapsed_groups", set())),
+            }
+
+        payload = {
+            "format": "laogu_workspace_backup",
+            "schema_version": 1,
+            "app_version": VERSION,
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "task_configs": sanitized_tasks,
+            "blacklist_config": blacklist_cfg,
+            "personas_config": sanitized_personas,
+            "groups_config": groups_snapshot,
+        }
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        temp_file = dest.with_name(f".{dest.name}.tmp.{os.getpid()}_{threading.get_ident()}")
+        try:
+            temp_file.write_text(serialized, encoding="utf-8")
+            os.replace(temp_file, dest)
+        finally:
+            if temp_file.exists():
+                try:
+                    temp_file.unlink()
+                except OSError:
+                    pass
+
+        return {
+            "ok": True,
+            "path": str(dest),
+            "profiles_count": len(sanitized_tasks) if isinstance(sanitized_tasks, dict) else 0,
+            "groups_count": len(groups_snapshot.get("custom_groups") or []),
+            "blacklist_words_count": len(blacklist_cfg.get("blacklist_words") or []),
+            "personas_count": len((sanitized_personas or {}).get("personas") or {}) if isinstance(sanitized_personas, dict) else 0,
+        }
+
+    def import_workspace_backup(self, source_path: str | Path) -> dict[str, Any]:
+        """校验并安全合并导入整套工作区配置备份（账号任务配置、黑名单、AI 人设与分组）."""
+        src = Path(source_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"备份文件不存在: {src}")
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"备份文件不是合法的 JSON 格式: {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise ValueError("备份文件根节点必须为 JSON 对象")
+
+        fmt = data.get("format")
+        if fmt is not None and fmt != "laogu_workspace_backup":
+            raise ValueError(f"不支持的备份文件格式标识: {fmt}")
+        known_sections = ("task_configs", "blacklist_config", "personas_config", "groups_config")
+        if not any(k in data for k in known_sections):
+            raise ValueError("备份文件缺少有效的配置段落（task_configs / blacklist_config / personas_config / groups_config）")
+
+        imported_profiles = 0
+        raw_tasks = data.get("task_configs")
+        if isinstance(raw_tasks, dict):
+            for raw_pid, raw_entry in raw_tasks.items():
+                pid = str(raw_pid or "").strip()
+                if not pid or not isinstance(raw_entry, dict):
+                    continue
+                clean_entry = self._sanitize_backup_mapping(raw_entry)
+                active_cfg = clean_entry.get("active") if isinstance(clean_entry.get("active"), dict) else clean_entry
+                if isinstance(active_cfg, dict) and active_cfg:
+                    candidate = dict(active_cfg)
+                    try:
+                        self.set_profile_task_config(pid, candidate)
+                    except ValueError:
+                        # 历史备份若带已过期的单次定时时间，自动降级为 smart 以保障恢复成功
+                        if candidate.get("schedule_mode") == "scheduled":
+                            candidate["schedule_mode"] = "smart"
+                        self.set_profile_task_config(pid, candidate)
+                    imported_profiles += 1
+                next_run_cfg = clean_entry.get("next_run")
+                if isinstance(next_run_cfg, dict) and next_run_cfg:
+                    normalized_next = self._normalize_profile_task_config(next_run_cfg)
+                    self.runtime_config.update(pid, normalized_next, mode="NEXT_RUN")
+
+        blacklist_words_count = 0
+        bl_cfg = data.get("blacklist_config")
+        if isinstance(bl_cfg, dict):
+            saved_bl = self.save_blacklist_config(bl_cfg)
+            blacklist_words_count = len(saved_bl.get("blacklist_words") or [])
+
+        imported_personas = 0
+        p_cfg = data.get("personas_config")
+        if isinstance(p_cfg, dict):
+            clean_p = self._sanitize_backup_mapping(p_cfg)
+            current_p = self.get_account_personas_config()
+            merged_p = dict(current_p) if isinstance(current_p, dict) else {"version": 1, "default_persona": {}, "personas": {}}
+            if isinstance(clean_p.get("default_persona"), dict):
+                cur_def = dict(merged_p.get("default_persona") or {})
+                cur_def.update(clean_p["default_persona"])
+                merged_p["default_persona"] = cur_def
+            if isinstance(clean_p.get("custom_templates"), dict):
+                cur_tpls = dict(merged_p.get("custom_templates") or {})
+                cur_tpls.update(clean_p["custom_templates"])
+                merged_p["custom_templates"] = cur_tpls
+            existing_accs = dict(merged_p.get("personas") or {})
+            incoming_accs = clean_p.get("personas")
+            if isinstance(incoming_accs, dict):
+                for acc_id, acc_val in incoming_accs.items():
+                    if not isinstance(acc_val, dict) or not str(acc_id).strip():
+                        continue
+                    cur_acc = dict(existing_accs.get(str(acc_id)) or {})
+                    cur_acc.update(acc_val)
+                    existing_accs[str(acc_id)] = cur_acc
+                    imported_personas += 1
+            merged_p["personas"] = existing_accs
+            self.save_account_personas_config(merged_p)
+
+        imported_groups = 0
+        g_cfg = data.get("groups_config")
+        if isinstance(g_cfg, dict):
+            gid_map: dict[str, str] = {}
+            raw_groups = g_cfg.get("custom_groups")
+            if isinstance(raw_groups, list):
+                for g_item in raw_groups:
+                    if not isinstance(g_item, dict):
+                        continue
+                    g_name = str(g_item.get("name") or "").strip()
+                    if not g_name:
+                        continue
+                    rec = self.group_store.create_group(g_name)
+                    old_gid = str(g_item.get("group_id") or rec.group_id).strip()
+                    gid_map[old_gid] = rec.group_id
+                    imported_groups += 1
+
+            raw_assign = g_cfg.get("profile_to_group")
+            if isinstance(raw_assign, dict):
+                by_target_gid: dict[str, list[str]] = {}
+                for pid, old_gid in raw_assign.items():
+                    clean_pid = str(pid or "").strip()
+                    mapped_gid = gid_map.get(str(old_gid or "").strip())
+                    if clean_pid and mapped_gid:
+                        by_target_gid.setdefault(mapped_gid, []).append(clean_pid)
+                for target_gid, pids in by_target_gid.items():
+                    self.group_store.batch_assign_profiles(pids, target_gid)
+
+            raw_collapsed = g_cfg.get("collapsed_groups")
+            if isinstance(raw_collapsed, list):
+                for old_gid in raw_collapsed:
+                    mapped_gid = gid_map.get(str(old_gid or "").strip(), str(old_gid or "").strip())
+                    if mapped_gid:
+                        self.group_store.set_group_collapsed(mapped_gid, True)
+
+        return {
+            "ok": True,
+            "profiles_count": imported_profiles,
+            "groups_count": imported_groups,
+            "blacklist_words_count": blacklist_words_count,
+            "personas_count": imported_personas,
+        }
 
     def send_telegram_summary_report(self) -> tuple[bool, str]:
         """手动汇总当前所有账号数据并推送大盘战报到 Telegram (统一由持久化数据库驱动，与界面卡片100%一致)."""

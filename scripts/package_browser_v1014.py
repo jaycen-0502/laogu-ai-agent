@@ -40,7 +40,7 @@ README_TEXT = """老谷浏览器 (Laogu Browser) v1.0.14 完整免安装便携�
 
 【核心套件包含】
 1. 老谷浏览器主程序 (Laogu-Browser.exe)
-   - 基于 Wails v2.13.0 + Go 编译，原生开放 127.0.0.1 CDP 通信接口，可配合“老谷控制中心 (Laogu-Desktop v0.21.127)”使用。
+   - 基于 Wails v2.13.0 + Go 编译，原生开放 127.0.0.1 CDP 通信接口，可配合“老谷控制中心 (Laogu-Desktop v0.21.128)”使用。
    - 更新内容：V8 堆内存上限调整为 1536MB、限制单窗口渲染子进程数为 4 及磁盘缓存 100MB，显著降低多开场景内存与磁盘占用。
 2. 原生 Chromium 内核套件 (chrome/)
    - 内置 ungoogled-chromium_148.0.7778.215-1.1_windows_x64 纯净隔离内核（若打包环境存在）。

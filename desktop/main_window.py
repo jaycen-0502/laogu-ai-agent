@@ -5,13 +5,15 @@ from datetime import datetime
 import json
 import os
 import random
+import secrets
 import socket
 import sys
+import threading
 import time
 from typing import Any, Callable
 
-from PySide6.QtCore import QDateTime, QEasingCurve, QEvent, QItemSelection, QItemSelectionModel, QObject, QPoint, QPropertyAnimation, QRect, QSize, Qt, QThread, QThreadPool, QTime, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QMouseEvent, QColor, QKeySequence, QShortcut, QKeyEvent, QResizeEvent, QCursor, QGuiApplication
+from PySide6.QtCore import QDateTime, QEasingCurve, QEvent, QItemSelection, QItemSelectionModel, QObject, QPoint, QPropertyAnimation, QRect, QSize, Qt, QThread, QThreadPool, QTime, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QMouseEvent, QColor, QDesktopServices, QKeySequence, QShortcut, QKeyEvent, QResizeEvent, QCursor, QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -4164,6 +4166,9 @@ class TelegramConfigDialog(QDialog):
         self.controller = controller
         self._workers: set[FunctionWorker] = set()
         self._closed = False
+        self._bind_stop_event = threading.Event()
+        self._is_binding = False
+        self._last_bind_url = ""
         self.setWindowTitle("Telegram 机器人通知设置")
         self.setModal(True)
         self.setMinimumWidth(560)
@@ -4217,14 +4222,51 @@ class TelegramConfigDialog(QDialog):
         chat_id_container = QWidget()
         chat_id_vbox = QVBoxLayout(chat_id_container)
         chat_id_vbox.setContentsMargins(0, 0, 0, 0)
-        chat_id_vbox.setSpacing(4)
+        chat_id_vbox.setSpacing(6)
+
+        bind_action_hbox = QHBoxLayout()
+        bind_action_hbox.setContentsMargins(0, 0, 0, 0)
+        bind_action_hbox.setSpacing(8)
+
+        self.one_click_bind_btn = QPushButton("🚀 一键跳转绑定 TG 机器人")
+        self.one_click_bind_btn.setMinimumHeight(34)
+        self.one_click_bind_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.one_click_bind_btn.setToolTip("自动生成一次性防串号绑定码并打开 Telegram 深链，点一下 Start 即自动识别并保存")
+        self.one_click_bind_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2563EB;
+                color: #FFFFFF;
+                font-weight: bold;
+                font-size: 12px;
+                padding: 0 14px;
+                border-radius: 6px;
+                border: none;
+            }
+            QPushButton:hover {
+                background-color: #1D4ED8;
+            }
+            QPushButton:pressed {
+                background-color: #1E40AF;
+            }
+        """)
+        self.one_click_bind_btn.clicked.connect(self._on_one_click_bind_clicked)
+        bind_action_hbox.addWidget(self.one_click_bind_btn, 1)
+
+        self.copy_bind_link_btn = QPushButton("📋 复制链接")
+        self.copy_bind_link_btn.setMinimumHeight(34)
+        self.copy_bind_link_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_bind_link_btn.setToolTip("复制本次绑定深链地址到剪贴板")
+        self.copy_bind_link_btn.hide()
+        self.copy_bind_link_btn.clicked.connect(self._copy_bind_deep_link)
+        bind_action_hbox.addWidget(self.copy_bind_link_btn)
+        chat_id_vbox.addLayout(bind_action_hbox)
 
         chat_id_hbox = QHBoxLayout()
         chat_id_hbox.setContentsMargins(0, 0, 0, 0)
         chat_id_hbox.setSpacing(8)
 
         self.chat_id_input = QLineEdit(str(cfg.get("chat_id") or ""))
-        self.chat_id_input.setPlaceholderText("例如：88888888 (或点击右侧自动获取)")
+        self.chat_id_input.setPlaceholderText("例如：88888888 (或点击上方一键跳转绑定 / 右侧自动获取)")
         self.chat_id_input.setMinimumHeight(32)
         chat_id_hbox.addWidget(self.chat_id_input, 1)
 
@@ -4337,6 +4379,8 @@ class TelegramConfigDialog(QDialog):
 
     def closeEvent(self, event) -> None:
         self._closed = True
+        if hasattr(self, "_bind_stop_event") and self._bind_stop_event is not None:
+            self._bind_stop_event.set()
         super().closeEvent(event)
 
     def _is_dialog_alive(self) -> bool:
@@ -4351,6 +4395,8 @@ class TelegramConfigDialog(QDialog):
 
     def done(self, result: int) -> None:
         self._closed = True
+        if hasattr(self, "_bind_stop_event") and self._bind_stop_event is not None:
+            self._bind_stop_event.set()
         for worker in tuple(getattr(self, "_workers", ())):
             for sig in (worker.signals.finished, worker.signals.error, worker.signals.done):
                 try:
@@ -4360,6 +4406,148 @@ class TelegramConfigDialog(QDialog):
         if hasattr(self, "_workers"):
             self._workers.clear()
         super().done(result)
+
+    def _copy_bind_deep_link(self) -> None:
+        url = str(getattr(self, "_last_bind_url", "") or "").strip()
+        if not url:
+            return
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(url)
+        self.chat_id_status_label.setText(f"📋 已复制绑定深链：{url}")
+        self.chat_id_status_label.setStyleSheet("color: #2563EB; font-size: 11px;")
+
+    def _on_one_click_bind_clicked(self) -> None:
+        if getattr(self, "_is_binding", False):
+            self._bind_stop_event.set()
+            self._is_binding = False
+            self.one_click_bind_btn.setText("🚀 一键跳转绑定 TG 机器人")
+            self.chat_id_status_label.setText("已取消本次绑定等待。")
+            self.chat_id_status_label.setStyleSheet("color: #64748B; font-size: 11px;")
+            return
+
+        use_custom = self.bot_mode_combo.currentData() == "custom"
+        token = self.bot_token_input.text().strip()
+        if use_custom and not token:
+            QMessageBox.warning(self, "提示", "使用自定义私有机器人时，请先填写 Bot Token！")
+            return
+        proxy = self.proxy_input.text().strip()
+        bind_code = f"bind_{secrets.token_hex(4)}"
+
+        self._bind_stop_event = threading.Event()
+        stop_event = self._bind_stop_event
+        self._is_binding = True
+        self.one_click_bind_btn.setText("⏳ 等待你在 Telegram 点【开始】…（点击取消）")
+        self.chat_id_status_label.setText("正在解析机器人并准备拉起 Telegram 深链…")
+        self.chat_id_status_label.setStyleSheet("color: #0EA5E9; font-size: 11px;")
+
+        worker_holder: dict[str, FunctionWorker] = {}
+
+        def _bind_worker() -> dict[str, Any]:
+            bot_username = ""
+            if hasattr(self.controller, "get_telegram_bot_username"):
+                bot_username = str(
+                    self.controller.get_telegram_bot_username(
+                        bot_token=token,
+                        proxy_url=proxy,
+                        use_custom=use_custom,
+                    )
+                    or ""
+                ).strip().lstrip("@")
+            if not bot_username:
+                bot_username = "xchengxutz_bot"
+            deep_link = f"https://t.me/{bot_username}?start={bind_code}"
+            worker_obj = worker_holder.get("worker")
+            if worker_obj is not None:
+                worker_obj.signals.progress.emit(1, deep_link)
+            if stop_event.is_set():
+                return {"ok": False, "cancelled": True, "error": "已取消绑定等待。"}
+            if hasattr(self.controller, "poll_telegram_bind_chat_id"):
+                return self.controller.poll_telegram_bind_chat_id(
+                    bind_code=bind_code,
+                    bot_token=token,
+                    proxy_url=proxy,
+                    use_custom=use_custom,
+                    timeout_sec=60,
+                    stop_event=stop_event,
+                )
+            return {"ok": False, "error": "当前控制器不支持一次性绑定码轮询。"}
+
+        def _on_progress(_pct: int, deep_link: str) -> None:
+            if not self._is_dialog_alive() or stop_event.is_set():
+                return
+            self._last_bind_url = deep_link
+            self.copy_bind_link_btn.show()
+            QDesktopServices.openUrl(QUrl(deep_link))
+            self.chat_id_status_label.setText(f"🔗 已打开深链：{deep_link}（请点击底部 Start / 开始）")
+            self.chat_id_status_label.setStyleSheet("color: #2563EB; font-size: 11px;")
+            parent_win = self.parent()
+            if parent_win is not None and hasattr(parent_win, "statusBar"):
+                try:
+                    parent_win.statusBar().showMessage(f"Telegram 绑定深链: {deep_link}", 15000)
+                except Exception:
+                    pass
+
+        def _apply_bind_result(res: Any) -> None:
+            if not self._is_dialog_alive():
+                return
+            self._is_binding = False
+            self.one_click_bind_btn.setText("🚀 一键跳转绑定 TG 机器人")
+            if isinstance(res, dict) and res.get("ok") and res.get("chat_id"):
+                cid = str(res["chat_id"]).strip()
+                uname = str(res.get("username") or "").strip().lstrip("@")
+                fname = str(res.get("first_name") or "").strip()
+                disp = f"@{uname}" if uname else (fname or cid)
+
+                self.chat_id_input.setText(cid)
+                self.enabled_checkbox.setChecked(True)
+                cfg_data = {
+                    "enabled": True,
+                    "use_custom_bot": use_custom,
+                    "bot_token": token,
+                    "chat_id": cid,
+                    "proxy_url": self.proxy_input.text().strip(),
+                    "notify_on_account_finish": self.notify_on_finish_cb.isChecked(),
+                    "notify_on_all_finish": True,
+                    "notify_on_risk_alert": self.notify_on_risk_alert_cb.isChecked(),
+                }
+                if hasattr(self.controller, "save_telegram_config"):
+                    self.controller.save_telegram_config(cfg_data)
+
+                self.chat_id_status_label.setText(f"✅ 已自动绑定 {disp} (ID: {cid}) 并完成保存！")
+                self.chat_id_status_label.setStyleSheet("color: #10B981; font-size: 11px; font-weight: bold;")
+
+                # 异步推送一条成功回执确认通知
+                receipt = "✅ 老谷控制中心绑定成功！账号战报、回关排行与风控告警将实时推送至此。"
+                notifier = getattr(self.controller, "telegram_notifier", None)
+                if notifier is not None and hasattr(notifier, "send_raw_message"):
+                    eff_token = token if (use_custom and token) else None
+                    self._start_async_task(
+                        lambda: notifier.send_raw_message(
+                            chat_id=cid,
+                            text=receipt,
+                            bot_token=eff_token,
+                            proxy_url=self.proxy_input.text().strip() or None,
+                        ),
+                        lambda _r: None,
+                        lambda _e: None,
+                    )
+            elif isinstance(res, dict) and res.get("cancelled"):
+                self.chat_id_status_label.setText("已取消本次绑定等待。")
+                self.chat_id_status_label.setStyleSheet("color: #64748B; font-size: 11px;")
+            else:
+                err_msg = (res.get("error") if isinstance(res, dict) else str(res or "")) or "绑定未完成，请重试。"
+                self.chat_id_status_label.setText(f"⚠️ {err_msg}")
+                self.chat_id_status_label.setStyleSheet("color: #DC2626; font-size: 11px; font-weight: 500;")
+
+        worker = FunctionWorker(_bind_worker)
+        worker_holder["worker"] = worker
+        self._workers.add(worker)
+        worker.signals.progress.connect(_on_progress)
+        worker.signals.finished.connect(_apply_bind_result)
+        worker.signals.error.connect(lambda err: _apply_bind_result({"ok": False, "error": f"绑定轮询异常: {err}"}))
+        worker.signals.done.connect(lambda: self._workers.discard(worker))
+        QThreadPool.globalInstance().start(worker)
 
     def _start_async_task(
         self,
@@ -7623,6 +7811,18 @@ class MainWindow(QMainWindow):
         self.ai_persona_button.clicked.connect(self._open_ai_persona_config)
         status_box.addWidget(self.ai_persona_button)
 
+        self.backup_restore_button = QPushButton("📦 备份/恢复")
+        self.backup_restore_button.setObjectName("backupRestoreButton")
+        self.backup_restore_button.setMinimumHeight(32)
+        self.backup_restore_button.setToolTip("一键导出或导入整套账号任务配置、敏感词库、AI 人设与自定义分组（自动排除敏感凭据）")
+        backup_menu = QMenu(self)
+        export_backup_action = backup_menu.addAction("📤 导出配置备份…")
+        export_backup_action.triggered.connect(self._export_workspace_backup)
+        import_backup_action = backup_menu.addAction("📥 导入配置备份…")
+        import_backup_action.triggered.connect(self._import_workspace_backup)
+        self.backup_restore_button.setMenu(backup_menu)
+        status_box.addWidget(self.backup_restore_button)
+
         self.check_update_button = QPushButton("🔄 检查更新")
         self.check_update_button.setObjectName("checkUpdateButton")
         self.check_update_button.setMinimumHeight(32)
@@ -10232,6 +10432,57 @@ class MainWindow(QMainWindow):
         records = list(self._account_rows_by_id.values())
         dialog = AIPersonaConfigDialog(self.controller, accounts=records, parent=self)
         dialog.exec()
+
+    def _export_workspace_backup(self) -> None:
+        default_name = f"laogu-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出控制中心配置备份",
+            default_name,
+            "JSON 备份文件 (*.json);;所有文件 (*.*)",
+        )
+        if not file_path:
+            return
+        try:
+            summary = self.controller.export_workspace_backup(file_path)
+            msg = (
+                f"已导出整套工作区配置至：\n{summary.get('path', file_path)}\n\n"
+                f"• 账号任务配置：{summary.get('profiles_count', 0)} 个\n"
+                f"• 自定义分组：{summary.get('groups_count', 0)} 个\n"
+                f"• 全局敏感词：{summary.get('blacklist_words_count', 0)} 个\n"
+                f"• 独立 AI 人设：{summary.get('personas_count', 0)} 个\n\n"
+                "（已自动排除私信密码、协同码与 API 密钥等敏感凭据）"
+            )
+            self._log(f"[配置备份] 已导出至 {file_path}")
+            QMessageBox.information(self, "导出成功", msg)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", f"导出配置备份失败：\n{exc}")
+
+    def _import_workspace_backup(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入控制中心配置备份",
+            "",
+            "JSON 备份文件 (*.json);;所有文件 (*.*)",
+        )
+        if not file_path:
+            return
+        try:
+            summary = self.controller.import_workspace_backup(file_path)
+            self._update_blacklist_button_state()
+            self._load_registry()
+            self.refresh_account_view()
+            msg = (
+                f"已成功恢复配置备份：\n"
+                f"• 导入账号任务配置：{summary.get('profiles_count', 0)} 个\n"
+                f"• 导入自定义分组：{summary.get('groups_count', 0)} 个\n"
+                f"• 恢复全局敏感词：{summary.get('blacklist_words_count', 0)} 个\n"
+                f"• 导入独立 AI 人设：{summary.get('personas_count', 0)} 个"
+            )
+            self._log(f"[配置恢复] 已导入 {file_path}")
+            QMessageBox.information(self, "导入成功", msg)
+        except Exception as exc:
+            QMessageBox.warning(self, "导入失败", f"导入配置备份失败：\n{exc}")
 
     def _open_blacklist_config(self) -> None:
         dialog = BlacklistConfigDialog(self.controller, parent=self)
